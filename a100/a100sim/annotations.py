@@ -6,6 +6,7 @@ These are custom Mitsuba outputs. They do not invoke RTX sensors or Replicator.
 from __future__ import annotations
 
 import json
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -151,7 +152,12 @@ def capture_primary_surfaces(
             "semantic_id": np.asarray(semantics).reshape(height, width),
             "valid": np.asarray(valid).reshape(height, width),
         }
-    np.savez_compressed(str(prefix) + "-annotations.npz", **arrays)
+    # Keep the same lossless .npy members and avoid high deflate effort in the capture loop.
+    with zipfile.ZipFile(str(prefix) + "-annotations.npz", "w",
+                         compression=zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
+        for name, array in arrays.items():
+            with archive.open(name + ".npy", "w", force_zip64=True) as member:
+                np.lib.format.write_array(member, array, allow_pickle=False)
     metadata = {
         "backend": {"cuda_ad_rgb": "Mitsuba CUDA primary-ray intersections",
                     "llvm_ad_rgb": "Mitsuba LLVM CPU primary-ray intersections",
@@ -175,13 +181,14 @@ def capture_primary_surfaces(
     if valid_np.any():
         near, far = np.percentile(depth_np[valid_np], [2, 98])
         scaled[valid_np] = 1 - np.clip((depth_np[valid_np] - near) / max(far - near, 1e-6), 0, 1)
-    Image.fromarray((scaled * 255).astype("uint8")).save(str(prefix) + "-depth.png")
+    Image.fromarray((scaled * 255).astype("uint8")).save(str(prefix) + "-depth.png", compress_level=1)
     normal_rgb = np.where(valid_np[:, :, None], arrays["normal_world"] * 0.5 + 0.5, 0)
-    Image.fromarray((np.clip(normal_rgb, 0, 1) * 255).astype("uint8")).save(str(prefix) + "-normals.png")
+    Image.fromarray((np.clip(normal_rgb, 0, 1) * 255).astype("uint8")).save(
+        str(prefix) + "-normals.png", compress_level=1)
     ids = arrays["instance_id"]
     colors = np.stack([(ids * 67) % 255, (ids * 131) % 255, (ids * 197) % 255], axis=-1).astype("uint8")
     colors[~valid_np] = 0
-    Image.fromarray(colors).save(str(prefix) + "-instances.png")
+    Image.fromarray(colors).save(str(prefix) + "-instances.png", compress_level=1)
     return {
         "arrays": str(prefix) + "-annotations.npz",
         "labels": str(prefix) + "-labels.json",
