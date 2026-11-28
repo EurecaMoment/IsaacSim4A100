@@ -7,12 +7,12 @@ import time
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
 from pxr import Gf, Sdf, Usd, UsdGeom, UsdLux
 
 from a100sim.scenes.physics_state import validate_retained_poses
 from a100sim.scenes.sessions import Sessions, prim_path
 from a100sim.service_queue import integer, persist
+from .png_writer import png_writer
 
 
 @contextmanager
@@ -45,12 +45,12 @@ def calibration(stage, camera_path):
     }
 
 
-def capture_view(annotators, directory, size, info):
+def capture_view(annotators, directory, size, info, save_png):
     image = np.asarray(annotators["rgb"].get_data())
     if image.shape[:2] != (size, size) or image.ndim != 3 or image.shape[2] < 3:
         raise RuntimeError("RTX returned an incomplete RGB frame")
     path = directory / "render.png"
-    Image.fromarray(image[:, :, :3]).save(path)
+    save_png(image[:, :, :3].copy(), path)
     result = {**info, "image": str(path), "resolution": [size, size],
               "native_rtx": True, "cpu_fallback": False, "replicator": True,
               "render_backend": "omni.hydra.rtx", "renderer": "RayTracedLighting"}
@@ -165,10 +165,12 @@ class RetainedSessions(Sessions):
                     raise TimeoutError("Retained RTX frame timed out")
             step.result()
             frames = []
-            for index, (view, product) in enumerate(zip(views, products)):
-                target = directory / f"view_{index:02d}"
-                target.mkdir()
-                frames.append(capture_view(product["annotators"], target, size, {**view, "rt_subframes": subframes}))
+            with png_writer(len(views)) as save_png:
+                for index, (view, product) in enumerate(zip(views, products)):
+                    target = directory / f"view_{index:02d}"
+                    target.mkdir()
+                    frames.append(capture_view(product["annotators"], target, size,
+                                               {**view, "rt_subframes": subframes}, save_png))
             return {"frames": frames, "physics_tick": metadata["physics_tick"], "cpu_fallback": False,
                     "native_rtx": True, "replicator": True}
         finally:

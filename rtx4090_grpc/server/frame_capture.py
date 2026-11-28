@@ -18,16 +18,17 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PIL import Image
-from pxr import Gf, Sdf, Usd, UsdGeom, UsdLux, UsdPhysics, Vt
+from pxr import Gf, UsdGeom, UsdPhysics
 
 from rtx4090.service import RtxQueue
 
-from a100sim.materials import author_material, read_mesh_channels, read_mesh_colors
+from a100sim.materials import author_material
 from a100sim.service_queue import ASSET_ROOT, persist
 from a100sim import MAX_IMAGE_SIZE, MAX_SAMPLES_PER_PIXEL
 from a100sim.views import MAX_VIEWS, camera_views, prepare_capture
 from .views import registered_mesh, visible_objects
+from .mesh_visual import MeshVisuals
+from .png_writer import png_writer
 
 
 class RtxQueueWithFrameCapture(RtxQueue):
@@ -36,6 +37,10 @@ class RtxQueueWithFrameCapture(RtxQueue):
     # ------------------------------------------------------------------
     # run_one：在不改动上游的前提下，接入取消 / 进度 / 产物清单收尾
     # ------------------------------------------------------------------
+
+    def __init__(self, output, app, capacity=64):
+        super().__init__(output, app, capacity)
+        self._mesh_visuals = MeshVisuals()
 
     def _manager(self):
         return getattr(self, "manager", None)
@@ -166,7 +171,6 @@ class RtxQueueWithFrameCapture(RtxQueue):
     # ------------------------------------------------------------------
 
     def process(self, request: dict[str, Any], directory: Path) -> dict[str, Any]:
-        from pxr import Gf, Sdf, Usd, UsdGeom, UsdLux, UsdPhysics, Vt
         import omni.usd
 
         if "retained" in request:
@@ -219,26 +223,8 @@ class RtxQueueWithFrameCapture(RtxQueue):
             else:
                 UsdPhysics.MassAPI.Apply(root.GetPrim()).CreateMassAttr(body["mass"])
             visual_path = path + "/Visual"
-            channels = {}
             if body["shape"] == "mesh":
-                asset = Path(body["asset"])
-                with np.load(asset / "mesh.npz", allow_pickle=False) as data:
-                    vertices, faces = data["vertices"], data["faces"]
-                    normals = data["normals"]
-                    colors = read_mesh_colors(data, len(vertices))
-                    channels = read_mesh_channels(data, len(vertices))
-                visual = UsdGeom.Mesh.Define(stage, visual_path)
-                visual.CreatePointsAttr(Vt.Vec3fArray.FromNumpy(vertices.astype(np.float32)))
-                visual.CreateFaceVertexCountsAttr(Vt.IntArray.FromNumpy(np.full(len(faces), 3, np.int32)))
-                visual.CreateFaceVertexIndicesAttr(Vt.IntArray.FromNumpy(faces.reshape(-1).astype(np.int32)))
-                visual.CreateNormalsAttr(Vt.Vec3fArray.FromNumpy(normals.astype(np.float32)))
-                visual.SetNormalsInterpolation("vertex")
-                visual.CreateSubdivisionSchemeAttr("none")
-                visual.CreateDisplayColorPrimvar("vertex").Set(Vt.Vec3fArray.FromNumpy(colors.astype(np.float32)))
-                UsdPhysics.MeshCollisionAPI.Apply(visual.GetPrim()).CreateApproximationAttr("convexHull")
-                if (asset / "object.ply").is_file():
-                    visual.GetPrim().CreateAttribute("a100sim:gaussianAsset", Sdf.ValueTypeNames.Asset).Set(
-                        Sdf.AssetPath(str(asset / "object.ply")))
+                visual = self._mesh_visuals.add(stage, visual_path, body)
             elif body["shape"] == "sphere":
                 visual = UsdGeom.Sphere.Define(stage, visual_path)
                 visual.CreateRadiusAttr(body["radius"])
@@ -248,8 +234,8 @@ class RtxQueueWithFrameCapture(RtxQueue):
                 visual.CreateSizeAttr(1)
                 visual.AddScaleOp().Set(Gf.Vec3f(*body["size"]))
                 visual.CreateDisplayColorAttr([Gf.Vec3f(*body["color"])])
-            if channels or body.get("material"):
-                author_material(visual, body.get("material", {}), channels)
+            if body["shape"] != "mesh" and body.get("material"):
+                author_material(visual, body["material"])
             UsdPhysics.CollisionAPI.Apply(visual.GetPrim())
 
         physics = None
@@ -550,21 +536,22 @@ class RtxQueueWithFrameCapture(RtxQueue):
         task.result()
 
         results = {}
-        for product in ctx["products"]:
-            calibration = product["calibration"]
-            if calibration is None:
-                return self._read_camera(frame_idx, directory, ctx["size"], product["annotators"])
-            view_id = calibration["id"]
-            view_dir = directory / "views" / view_id
-            view_dir.mkdir(parents=True, exist_ok=True)
-            paths = self._read_camera(frame_idx, view_dir, ctx["size"], product["annotators"], view_id)
-            persist(view_dir / "camera.json", {**calibration, "frame": frame_idx})
-            results[view_id] = {**paths, "camera": str(view_dir / "camera.json"),
-                                "annotations": str(view_dir / "annotations.json")}
+        with png_writer(len(ctx["products"])) as save_png:
+            for product in ctx["products"]:
+                calibration = product["calibration"]
+                if calibration is None:
+                    return self._read_camera(frame_idx, directory, ctx["size"], product["annotators"], save_png)
+                view_id = calibration["id"]
+                view_dir = directory / "views" / view_id
+                view_dir.mkdir(parents=True, exist_ok=True)
+                paths = self._read_camera(frame_idx, view_dir, ctx["size"], product["annotators"], save_png, view_id)
+                persist(view_dir / "camera.json", {**calibration, "frame": frame_idx})
+                results[view_id] = {**paths, "camera": str(view_dir / "camera.json"),
+                                    "annotations": str(view_dir / "annotations.json")}
         return {**next(iter(results.values())), "views": results}
 
     @staticmethod
-    def _read_camera(frame_idx: int, frame_dir: Path, size: int, annotators: dict, view_id=None) -> dict:
+    def _read_camera(frame_idx: int, frame_dir: Path, size: int, annotators: dict, save_png, view_id=None) -> dict:
 
         # 3. 读 annotators + 写盘
         rgb = np.asarray(annotators["rgb"].get_data())[:, :, :3].copy()
@@ -579,7 +566,7 @@ class RtxQueueWithFrameCapture(RtxQueue):
             raise RuntimeError(f"Frame {frame_idx} bad shapes: rgb={rgb.shape} depth={depth.shape} sem={semantic.shape}")
 
         image_path = frame_dir / "render.png"
-        Image.fromarray(rgb).save(image_path)
+        save_png(rgb, image_path)
         np.save(frame_dir / "depth_m.npy", depth)
         np.save(frame_dir / "semantic_ids.npy", semantic)
         np.save(frame_dir / "instance_ids.npy", instance)
