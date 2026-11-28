@@ -63,7 +63,7 @@ export ISAAC_GPU="$ISAACSIM_GPU_UUID"
 [[ "$A100SIM_DRIVER_VERSION" = "$ISAACSIM_GPU_DRIVER" ]] || {
     echo 'A100SIM_DRIVER_VERSION differs from the selected host driver; update it or leave it empty.' >&2; exit 2;
 }
-export A100SIM_STATE_ROOT="$ISAACSIM_STATE_ROOT/cuda"
+export A100SIM_STATE_ROOT="${ISAACSIM_CUDA_STATE_ROOT:-$ISAACSIM_STATE_ROOT/cuda}"
 export A100SIM_RESIDENT_PORT="$ISAACSIM_PORT"
 export A100SIM_GENERIC_PORT="${ISAACSIM_INTERNAL_PORT:-18323}"
 case "$action" in
