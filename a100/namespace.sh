@@ -28,11 +28,12 @@ done
 }
 mkdir -p "$rootfs$A100SIM_CUDA_ROOT"
 mount --bind "$A100SIM_CUDA_ROOT" "$rootfs$A100SIM_CUDA_ROOT"
+# OptiX loads the driver-matched GPU compiler at runtime even for a minimal miss program.
 while IFS= read -r library; do
     name="$(basename "$library")"
     touch "$rootfs/opt/host-nvidia/$name"
     mount --bind "$library" "$rootfs/opt/host-nvidia/$name"
-done < <(/sbin/ldconfig -p | awk '/libcuda\.so|libnvidia-ptxjitcompiler|libnvidia-nvvm|libnvidia-fatbinaryloader|libnvidia-ml\.so/ && /x86-64/ {print $NF}' | sort -u)
+done < <(/sbin/ldconfig -p | awk '/libcuda\.so|libnvidia-gpucomp\.so|libnvidia-ptxjitcompiler|libnvidia-nvvm|libnvidia-fatbinaryloader|libnvidia-ml\.so/ && /x86-64/ {print $NF}' | sort -u)
 if [[ -n "${A100SIM_CXX_LIB_DIR:-}" ]]; then
     for name in libstdc++.so.6 libgcc_s.so.1; do
         touch "$rootfs/opt/host-nvidia/$name"
