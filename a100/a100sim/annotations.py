@@ -107,21 +107,18 @@ def _visible_surface_normal(hit, ray_direction):
     return dr.select(back_face != opposite_winding, -shading, shading)
 
 
-def capture_primary_surfaces(
-    scene: Any, stage: Any, sources: list[dict[str, Any]], camera_world: Any, prefix: Path,
-    sensor: Any = None, surface_ids: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Save metric depth, world normals, and explicit USD instance/semantic IDs.
+def capture_primary_surfaces(scene, stage, sources, camera_world, prefix, sensor=None, surface_ids=None):
+    """Trace and save one view on the calling thread."""
+    arrays, metadata = read_primary_surfaces(scene, stage, sources, camera_world, sensor, surface_ids)
+    return write_primary_surfaces(prefix, arrays, metadata)
 
-    Rays use pixel centers without motion blur. Depth is camera-forward Z in
-    meters, range is Euclidean distance from the camera center. Misses are zero.
-    Semantic classes must be authored on a prim or ancestor with the custom
-    ``a100sim:semanticLabel`` string attribute. Unlabeled surfaces use ID zero.
-    """
+
+def read_primary_surfaces(scene, stage, sources, camera_world, sensor=None, surface_ids=None,
+                          *, owned_arrays=False):
+    """Trace pixel-center rays on the renderer thread and read back metric and ID arrays."""
     import drjit as dr
     import mitsuba as mi
     import numpy as np
-    from PIL import Image
     from pxr import UsdGeom
 
     if mi.variant() not in {"cuda_ad_rgb", "llvm_ad_rgb", "scalar_rgb"}:
@@ -164,12 +161,6 @@ def capture_primary_surfaces(
             "semantic_id": np.asarray(semantics).reshape(height, width),
             "valid": np.asarray(valid).reshape(height, width),
         }
-    # Keep the same lossless .npy members and avoid high deflate effort in the capture loop.
-    with zipfile.ZipFile(str(prefix) + "-annotations.npz", "w",
-                         compression=zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
-        for name, array in arrays.items():
-            with archive.open(name + ".npy", "w", force_zip64=True) as member:
-                np.lib.format.write_array(member, array, allow_pickle=False)
     metadata = {
         "backend": {"cuda_ad_rgb": "Mitsuba CUDA primary-ray intersections",
                     "llvm_ad_rgb": "Mitsuba LLVM CPU primary-ray intersections",
@@ -188,6 +179,24 @@ def capture_primary_surfaces(
         "instances": labels,
         "classes": classes,
     }
+    if owned_arrays:
+        # Drop each Dr.Jit array's NumPy ownership chain on its originating thread.
+        arrays = {key: value.copy(order="C") for key, value in arrays.items()}
+    return arrays, metadata
+
+
+def write_primary_surfaces(prefix, arrays, metadata):
+    """Encode completed host arrays, labels and previews without a render context."""
+    import numpy as np
+    from PIL import Image
+
+    labels, classes = metadata["instances"], metadata["classes"]
+    # Keep the same lossless .npy members and avoid high deflate effort in the capture loop.
+    with zipfile.ZipFile(str(prefix) + "-annotations.npz", "w",
+                         compression=zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
+        for name, array in arrays.items():
+            with archive.open(name + ".npy", "w", force_zip64=True) as member:
+                np.lib.format.write_array(member, array, allow_pickle=False)
     Path(str(prefix) + "-labels.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     valid_np, depth_np = arrays["valid"], arrays["depth_m"]
     scaled = np.zeros_like(depth_np)

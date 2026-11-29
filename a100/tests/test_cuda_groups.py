@@ -4,6 +4,7 @@ import importlib.util
 import os
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -38,10 +39,34 @@ class RenderGroupTests(unittest.TestCase):
             camera.AddTranslateOp().Set((0.15 * index, 0, 7))
             cameras.append(str(camera.GetPath()))
 
-        launched = []
-        with tempfile.TemporaryDirectory() as tmp, patch.object(mi, "render", wraps=mi.render) as render:
+        from a100sim import usd_renderer
+        main_thread = threading.get_ident()
+        second_launch, group_written = threading.Event(), threading.Event()
+        published = []
+        actual_render, actual_write = mi.render, usd_renderer._write_camera_group
+
+        def render_group(*args, **kwargs):
+            self.assertEqual(threading.get_ident(), main_thread)
+            if render.call_count == 2:
+                second_launch.set()
+                self.assertTrue(group_written.wait(10))
+            return actual_render(*args, **kwargs)
+
+        def write_group(views, metrics, started, callback):
+            self.assertNotEqual(threading.get_ident(), main_thread)
+            for _, _, rgb, (arrays, _), _ in views:
+                self.assertIsInstance(rgb, np.ndarray)
+                self.assertTrue(all(a.flags.owndata for a in arrays.values()))
+            if metrics["first_camera_index"] == 0:
+                self.assertTrue(second_launch.wait(10))
+            result = actual_write(views, metrics, started, callback)
+            group_written.set()
+            return result
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(mi, "render", side_effect=render_group) as render, \
+                patch.object(usd_renderer, "_write_camera_group", side_effect=write_group):
             def on_view(index, frame):
-                launched.append(render.call_count)
+                published.append(index)
                 self.assertEqual(frame["camera"], cameras[index])
                 self.assertEqual(frame["spp"], 7)
                 self.assertFalse(frame["cpu_fallback"])
@@ -55,10 +80,18 @@ class RenderGroupTests(unittest.TestCase):
 
             result = render_stage(stage, cameras[0], "mesh", tmp, size=64, spp=7, annotations=True,
                                   cameras=cameras, individual_views=True, on_view=on_view)
-        self.assertEqual(launched, [1, 1, 2])
+        self.assertEqual(published, [0, 1, 2])
         self.assertEqual(result["geometry_builds"], 1)
         self.assertEqual(result["render_launches"], 2)
         self.assertEqual(result["camera_parallelism"], 2)
+        self.assertLess(result["render_groups"][1]["render_started_seconds"],
+                        result["render_groups"][0]["ready_seconds"])
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(usd_renderer, "_write_camera_group",
+                                                               side_effect=OSError("host output failure")):
+            with self.assertRaisesRegex(OSError, "host output failure"):
+                render_stage(stage, cameras[0], "mesh", tmp, size=64, spp=1, annotations=True,
+                             cameras=cameras, individual_views=True)
 
     @unittest.skipUnless(os.environ.get("A100SIM_RENDER_VARIANT") == "cuda_ad_rgb",
                          "Requires an available CUDA/OptiX device")

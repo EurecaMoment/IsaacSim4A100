@@ -10,6 +10,8 @@ a replacement implementation of Isaac Replicator or RTX sensor extensions.
 import math
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from uuid import uuid4
 
@@ -180,6 +182,28 @@ def _render_budget(backend, size, view_count, spp):
     return group_size, pass_spp
 
 
+def _write_camera_group(views, metrics, started, on_view):
+    """Publish views in order after their host RGB, labels, previews and arrays have closed."""
+    from .annotations import write_primary_surfaces
+
+    frames = []
+    for index, destination, rgb, annotation_inputs, frame in views:
+        tick = time.perf_counter()
+        # A NumPy RGB array uses Mitsuba's CPU Bitmap conversion and PNG writer.
+        mi.util.write_bitmap(str(destination), rgb, write_async=False)
+        metrics["rgb_output_seconds"] += time.perf_counter() - tick
+        if annotation_inputs is not None:
+            tick = time.perf_counter()
+            frame["annotations"] = write_primary_surfaces(destination.with_suffix(""), *annotation_inputs)
+            metrics["annotation_write_seconds"] += time.perf_counter() - tick
+        if on_view is not None:
+            on_view(index, frame)
+        frames.append(frame)
+    metrics["annotation_seconds"] = metrics["annotation_trace_seconds"] + metrics["annotation_write_seconds"]
+    metrics["ready_seconds"] = time.perf_counter() - started
+    return frames
+
+
 def render_stage(stage, camera_path, mode, output, size=512, spp=64, seed=42, gaussian_gain=1.0,
                  annotations=False, cameras=None, individual_views=False, on_view=None, resident_cache=None):
     if mi.variant() not in {"cuda_ad_rgb", "llvm_ad_rgb", "scalar_rgb"}:
@@ -330,49 +354,65 @@ def render_stage(stage, camera_path, mode, output, size=512, spp=64, seed=42, ga
                 "setup_seconds": setup_seconds, "render_seconds": frame["render_seconds"],
                 "annotation_seconds": frame["annotation_seconds"], "render_groups": [group]}
     output.mkdir(parents=True, exist_ok=True)
+    from .annotations import read_primary_surfaces
+
+    overlap = render_backend == "cuda_ad_rgb" and len(camera_specs) > group_size
     frames, groups = [], []
-    render_seconds = annotation_seconds = 0.0
-    for start in range(0, len(camera_specs), group_size):
-        specs = camera_specs[start:start + group_size]
-        # Additional sensors render against the same scene and acceleration structure.
-        sensor = mi.load_dict(_batch_sensor(specs, size))
-        tick = time.perf_counter()
-        image = mi.render(scene, sensor=sensor, integrator=integrator, spp=spp, seed=seed)
-        dr.eval(image)
-        dr.sync_thread()
-        group_render = time.perf_counter() - tick
-        render_seconds += group_render
-        tick = time.perf_counter()
-        pixels = np.asarray(image).copy()
-        group_output = time.perf_counter() - tick
-        group_annotations = 0.0
-        del image
-        for local_index, (path, matrix, angle, sensor_config) in enumerate(specs):
-            index = start + local_index
+    render_seconds = 0.0
+
+    def read_views(specs, pixels, start, metrics):
+        # This generator is always consumed on the rendering thread.
+        for local, (path, matrix, angle, sensor_config) in enumerate(specs):
+            index = start + local
             destination = output / (f"view_{index}.png" if individual_views else f"camera-{index:03d}.png")
-            tick = time.perf_counter()
-            mi.util.write_bitmap(str(destination), pixels[:, local_index * size:(local_index + 1) * size], write_async=False)
-            group_output += time.perf_counter() - tick
-            annotation_result = None
+            annotation_inputs = None
             if annotations:
-                from .annotations import capture_primary_surfaces
                 tick = time.perf_counter()
-                annotation_result = capture_primary_surfaces(
-                    scene, stage, sources, matrix, destination.with_suffix(""),
-                    sensor=mi.load_dict(sensor_config), surface_ids=surface_ids)
-                group_annotations += time.perf_counter() - tick
-            frames.append({"image": destination.name if individual_views else str(destination),
-                           "camera": path, "camera_world": matrix.tolist(),
-                           "fov_degrees": angle, "resolution": [size, size], "spp": spp,
-                           "mode": mode, "native_rtx": False, "cpu_fallback": cpu_fallback,
-                           "render_backend": render_backend,
-                           **({"annotations": annotation_result} if annotation_result else {})})
-            if on_view is not None:
-                on_view(index, frames[-1])
-        annotation_seconds += group_annotations
-        groups.append({"first_camera_index": start, "camera_count": len(specs), "samples_per_pass": pass_spp, "spp": spp,
-                       "render_seconds": group_render, "rgb_output_seconds": group_output,
-                       "annotation_seconds": group_annotations, "ready_seconds": time.perf_counter() - started})
+                annotation_inputs = read_primary_surfaces(scene, stage, sources, matrix, mi.load_dict(sensor_config),
+                                                          surface_ids, owned_arrays=overlap)
+                metrics["annotation_trace_seconds"] += time.perf_counter() - tick
+            frame = {"image": destination.name if individual_views else str(destination),
+                     "camera": path, "camera_world": matrix.tolist(), "fov_degrees": angle,
+                     "resolution": [size, size], "spp": spp, "mode": mode, "native_rtx": False,
+                     "cpu_fallback": cpu_fallback, "render_backend": render_backend}
+            yield index, destination, pixels[:, local * size:(local + 1) * size], annotation_inputs, frame
+
+    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="capture-output") if overlap else nullcontext()
+    with executor as writer:
+        pending = None
+        try:
+            for start in range(0, len(camera_specs), group_size):
+                specs = camera_specs[start:start + group_size]
+                sensor = mi.load_dict(_batch_sensor(specs, size))
+                tick = time.perf_counter()
+                launch_seconds = tick - started
+                image = mi.render(scene, sensor=sensor, integrator=integrator, spp=spp, seed=seed)
+                dr.eval(image)
+                dr.sync_thread()
+                duration = time.perf_counter() - tick
+                render_seconds += duration
+                # At most one prior group is writing while the current group exposes.
+                if pending is not None:
+                    previous, pending = pending, None
+                    frames.extend(previous.result())
+                tick = time.perf_counter()
+                pixels = np.asarray(image).copy()
+                del image
+                metrics = {"first_camera_index": start, "camera_count": len(specs), "samples_per_pass": pass_spp,
+                           "spp": spp, "render_started_seconds": launch_seconds, "render_seconds": duration,
+                           "rgb_output_seconds": time.perf_counter() - tick, "annotation_trace_seconds": 0.0,
+                           "annotation_write_seconds": 0.0}
+                groups.append(metrics)
+                views = read_views(specs, pixels, start, metrics)
+                if writer is None:
+                    frames.extend(_write_camera_group(views, metrics, started, on_view))
+                else:
+                    # Capture all render-thread and CUDA-owned data before dispatch.
+                    pending = writer.submit(_write_camera_group, list(views), metrics, started, on_view)
+        finally:
+            if pending is not None:
+                frames.extend(pending.result())
+    annotation_seconds = sum(group["annotation_seconds"] for group in groups)
     return {**geometry_metrics, "frames": frames, "setup_seconds": setup_seconds, "render_seconds": render_seconds,
             "annotation_seconds": annotation_seconds, "camera_parallelism": group_size,
             "render_groups": groups, "render_launches": math.ceil(len(camera_specs) / group_size), "usd_sources": sources,
