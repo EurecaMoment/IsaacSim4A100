@@ -3,6 +3,7 @@
 import asyncio
 from contextlib import contextmanager
 from functools import partial
+import json
 import math
 import os
 import time
@@ -109,7 +110,8 @@ def capture_view(samples, directory, size, info, submit, ready):
 def camera_buffers(products, size, count, tiled):
     """Read each native AOV once per product and expose views over the returned buffers."""
     for product in products:
-        buffers = {key: reader.get_data() for key, reader in product["annotators"].items()}
+        # Device-backed render vars cross to host only when the finished frame is requested.
+        buffers = {key: reader.get_data(device="cpu") for key, reader in product["annotators"].items()}
         if not tiled:
             yield buffers
             continue
@@ -124,6 +126,25 @@ def camera_buffers(products, size, count, tiled):
             tile = np.s_[row * size:(row + 1) * size, column * size:(column + 1) * size]
             yield {key: ({**value, "data": value["data"][tile]} if isinstance(value, dict) else value[tile])
                    for key, value in buffers.items()}
+
+
+def render_settings():
+    """Snapshot operator settings once per job, including optional atomically replaced overrides."""
+    options = {"product_limit": os.environ.get("RTX4090_RETAINED_PRODUCT_LIMIT", "8"),
+               "warmup_frames": os.environ.get("RTX4090_RETAINED_WARMUP_FRAMES", "2"),
+               "tiled": os.environ.get("RTX4090_RETAINED_TILED", "0") == "1",
+               "aov_device": "cpu"}
+    path = os.environ.get("RTX4090_RETAINED_RENDER_SETTINGS")
+    if path:
+        overrides = json.loads(Path(path).read_text(encoding="utf-8"))
+        if not isinstance(overrides, dict) or overrides.keys() - options.keys():
+            raise ValueError("Unknown retained render settings")
+        options.update(overrides)
+    options["product_limit"] = integer(options["product_limit"], "retained product limit", 1, 32)
+    options["warmup_frames"] = integer(options["warmup_frames"], "warmup frames", 0, 120)
+    if type(options["tiled"]) is not bool or options["aov_device"] not in ("cpu", "cuda"):
+        raise ValueError("Invalid retained tile or AOV device setting")
+    return options
 
 
 class RetainedSessions(Sessions):
@@ -234,14 +255,15 @@ class RetainedSessions(Sessions):
                          instance="instance_id_segmentation", semantic="semantic_segmentation")
         # Every group observes the same paused stage and camera overlay. Limit simultaneous
         # Hydra render products on the 24 GiB 4090 independently of the requested view count.
-        limit = integer(os.environ.get("RTX4090_RETAINED_PRODUCT_LIMIT", "8"), "retained product limit", 1, 32)
+        settings = render_settings()
+        limit = settings["product_limit"]
         ready = partial(self.queue.publish_retained_frame, metadata) if "camera_views" in values and annotations else None
         groups = []
         frames = []
         for start in range(0, len(views), limit):
             group = views[start:start + limit]
             self.queue._progress(phase="rendering", frames_done=start, frames_total=len(views))
-            results, timing = self._render_group(group, start, directory, size, subframes, names, ready)
+            results, timing = self._render_group(group, start, directory, size, subframes, names, ready, settings)
             frames.extend(results)
             groups.append(timing)
             self.queue._progress(phase="rendering", frames_done=len(frames), frames_total=len(views))
@@ -249,12 +271,12 @@ class RetainedSessions(Sessions):
                 "native_rtx": True, "replicator": True, "render_groups": groups,
                 "render_launches": len(groups), "camera_parallelism": min(limit, len(views))}
 
-    def _render_group(self, views, start, directory, size, subframes, names, ready):
+    def _render_group(self, views, start, directory, size, subframes, names, ready, settings):
         import omni.replicator.core as rep
 
         products = []
-        tiled = len(views) > 1 and os.environ.get("RTX4090_RETAINED_TILED", "0") == "1"
-        warmup_frames = integer(os.environ.get("RTX4090_RETAINED_WARMUP_FRAMES", "2"), "warmup frames", 0, 120)
+        tiled = len(views) > 1 and settings["tiled"]
+        warmup_frames = settings["warmup_frames"]
         started = time.monotonic()
         print(f"RTX_RETAINED_GROUP first={start} count={len(views)} tiled={tiled} subframes={subframes} phase=attach", flush=True)
         try:
@@ -266,6 +288,8 @@ class RetainedSessions(Sessions):
                 products.append({"product": product, "annotators": annotators})
                 for key, name in names.items():
                     params = {"init_params": {"colorize": False}} if key in ("instance", "semantic") else {}
+                    if key in ("rgb", "depth", "range", "normals"):
+                        params["device"] = settings["aov_device"]
                     annotator = rep.AnnotatorRegistry.get_annotator(name, **params)
                     annotators[key] = annotator
                     annotator.attach([product])
@@ -274,6 +298,7 @@ class RetainedSessions(Sessions):
             for _ in range(warmup_frames):
                 self.queue.app.update()
             warmed = time.monotonic()
+            render_start_unix = time.time()
             print(f"RTX_RETAINED_GROUP first={start} phase=render", flush=True)
             # These native per-product OmniGraph nodes distinguish how often the annotators ran
             # from how often Python fetched their final CPU buffers. Inspect one representative product.
@@ -319,6 +344,7 @@ class RetainedSessions(Sessions):
         finally:
             self.queue._shutdown_frame_render({"products": products})
         timing = {"first_view": start, "views": len(views), "render_products": len(products), "tiled": tiled,
+                  "aov_device": settings["aov_device"], "render_start_unix": render_start_unix,
                   "observed_subframes": segments, "after_last_sample_seconds": rendered - mark,
                   "annotator_compute_counts": computes, "warmup_frames": warmup_frames, "attach_seconds": attached - started,
                   "warmup_seconds": warmed - attached, "render_seconds": rendered - warmed,
