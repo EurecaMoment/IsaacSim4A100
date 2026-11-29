@@ -4,6 +4,7 @@ import asyncio
 from contextlib import contextmanager
 import os
 import time
+import zipfile
 from pathlib import Path
 
 import numpy as np
@@ -12,7 +13,7 @@ from pxr import Gf, Sdf, Usd, UsdGeom, UsdLux
 from a100sim.scenes.physics_state import validate_retained_poses
 from a100sim.scenes.sessions import Sessions, prim_path
 from a100sim.service_queue import integer, persist
-from .png_writer import png_writer
+from .png_writer import encode_png, frame_writer
 
 
 @contextmanager
@@ -28,7 +29,8 @@ def rtx_light_units(stage):
                 if unit and unit.Get() == "linear_radiance" and prim.HasAPI(UsdLux.LightAPI):
                     intensity = UsdLux.LightAPI(prim).GetIntensityAttr()
                     intensity.Set(float(intensity.Get()) * 300.0)
-        yield
+            # Labels and render-only opinions must leave the retained stage untouched.
+            yield
     finally:
         session.subLayerPaths.remove(layer.identifier)
 
@@ -45,16 +47,25 @@ def calibration(stage, camera_path):
     }
 
 
-def capture_view(annotators, directory, size, info, save_png):
+def write_annotated_frame(image, path, arrays, arrays_path):
+    encode_png(image, path)
+    with zipfile.ZipFile(arrays_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
+        for name, array in arrays.items():
+            with archive.open(name + ".npy", "w", force_zip64=True) as member:
+                np.lib.format.write_array(member, array, allow_pickle=False)
+
+
+def capture_view(annotators, directory, size, info, submit):
     image = np.asarray(annotators["rgb"].get_data())
     if image.shape[:2] != (size, size) or image.ndim != 3 or image.shape[2] < 3:
         raise RuntimeError("RTX returned an incomplete RGB frame")
     path = directory / "render.png"
-    save_png(image[:, :, :3].copy(), path)
+    rgb = image[:, :, :3].copy()
     result = {**info, "image": str(path), "resolution": [size, size],
               "native_rtx": True, "cpu_fallback": False, "replicator": True,
               "render_backend": "omni.hydra.rtx", "renderer": "RayTracedLighting"}
     if "depth" not in annotators:
+        submit(encode_png, rgb, path)
         return result
     depth = np.asarray(annotators["depth"].get_data(), dtype=np.float32).reshape(size, size)
     ranges = np.asarray(annotators["range"].get_data(), dtype=np.float32).reshape(size, size)
@@ -77,10 +88,11 @@ def capture_view(annotators, directory, size, info, save_png):
             instances[str(identifier)] = {"prim_path": prim_path, "semantic_id": semantic_id,
                                           "semantic_label": classes.get(str(semantic_id), "")}
     arrays_path = directory / "annotations.npz"
-    np.savez_compressed(arrays_path, depth_m=np.where(valid, depth, 0),
-                        range_m=np.where(valid, ranges, 0), valid=valid,
-                        normal_world=np.where(valid[..., None], normals, 0),
-                        semantic_id=semantic_ids, instance_id=instance_ids)
+    # Replicator owns its annotator buffers. Hand only independent CPU data to the writers.
+    arrays = dict(depth_m=np.where(valid, depth, 0), range_m=np.where(valid, ranges, 0),
+                  valid=valid, normal_world=np.where(valid[..., None], normals, 0),
+                  semantic_id=semantic_ids.copy(), instance_id=instance_ids.copy())
+    submit(write_annotated_frame, rgb, path, arrays, arrays_path)
     labels_path = directory / "labels.json"
     labels = {"backend": "Isaac Sim RTX Replicator", "native_rtx": True, "replicator": True,
               "depth_convention": "camera-forward Z", "range_convention": "distance from camera origin",
@@ -116,21 +128,27 @@ class RetainedSessions(Sessions):
         return self._render(stage, metadata, values, directory)
 
     def _render(self, stage, metadata, values, directory):
-        with rtx_light_units(stage):
-            return self._render_views(stage, metadata, values, directory)
+        from a100sim.scenes.capture_cameras import capture_camera_views
 
-    def _render_views(self, stage, metadata, values, directory):
+        if set(values) - {"cameras", "camera_views", "size", "spp", "annotations"}:
+            raise ValueError("Unsupported capture fields")
+        with capture_camera_views(stage, values) as (cameras, view_ids), rtx_light_units(stage):
+            views = [calibration(stage, camera) for camera in cameras]
+            if view_ids is not None:
+                for view, view_id in zip(views, view_ids):
+                    view["view_id"] = view_id
+            return self._render_views(stage, metadata, values, directory, views)
+
+    def _render_views(self, stage, metadata, values, directory, views):
         import omni.replicator.core as rep
+        import omni.timeline
         from isaacsim.core.experimental.utils.semantics import add_labels
 
-        if set(values) - {"cameras", "size", "spp", "annotations"}:
-            raise ValueError("Unsupported capture fields")
-        cameras = values.get("cameras")
-        if not isinstance(cameras, list) or not 1 <= len(cameras) <= 32:
-            raise ValueError("Capture requires 1 to 32 authored cameras")
         size = integer(values.get("size", 768), "size", 64, 2048)
         subframes = integer(values.get("spp", 32), "spp", 1, 1024)
-        views = [calibration(stage, camera) for camera in cameras]
+        timeline = omni.timeline.get_timeline_interface()
+        if timeline.is_playing():
+            timeline.pause()
         self.queue._configure_rtx()
         annotations = values.get("annotations", True)
         if annotations:
@@ -160,17 +178,17 @@ class RetainedSessions(Sessions):
             deadline = time.monotonic() + float(os.environ.get("RTX4090_FRAME_TIMEOUT_SECONDS", "600"))
             while not step.done():
                 self.queue.app.update()
-                if time.monotonic() > deadline:
+                if not step.done() and time.monotonic() > deadline:
                     step.cancel()
                     raise TimeoutError("Retained RTX frame timed out")
             step.result()
             frames = []
-            with png_writer(len(views)) as save_png:
+            with frame_writer(len(views)) as submit:
                 for index, (view, product) in enumerate(zip(views, products)):
                     target = directory / f"view_{index:02d}"
                     target.mkdir()
                     frames.append(capture_view(product["annotators"], target, size,
-                                               {**view, "rt_subframes": subframes}, save_png))
+                                               {**view, "rt_subframes": subframes}, submit))
             return {"frames": frames, "physics_tick": metadata["physics_tick"], "cpu_fallback": False,
                     "native_rtx": True, "replicator": True}
         finally:

@@ -41,6 +41,9 @@ class RtxQueueWithFrameCapture(RtxQueue):
     def __init__(self, output, app, capacity=64):
         super().__init__(output, app, capacity)
         self._mesh_visuals = MeshVisuals()
+        from .retained_sessions import RetainedSessions
+
+        self._retained_sessions = RetainedSessions(self.output.parent / "sessions", self)
 
     def _manager(self):
         return getattr(self, "manager", None)
@@ -176,7 +179,6 @@ class RtxQueueWithFrameCapture(RtxQueue):
         if "retained" in request:
             from a100sim.rpc.storage import AssetStore
             from .rpc import native_pb2
-            from .retained_sessions import RetainedSessions
             from .retained_api import artifact_handles
             from .job_manager import _artifact_id
 
@@ -186,8 +188,7 @@ class RtxQueueWithFrameCapture(RtxQueue):
                 source = arguments.pop("source")
                 assets = AssetStore(ASSET_ROOT, 0, messages=native_pb2)
                 arguments["source_path"] = str(assets.resolve(**source))
-            sessions = RetainedSessions(self.output.parent / "sessions", self)
-            result = sessions.execute({"operation": command["operation"], **arguments}, directory)
+            result = self._retained_sessions.execute({"operation": command["operation"], **arguments}, directory)
             return {"native_result": artifact_handles(result, directory, _artifact_id)}
         self.body_ids = [body["id"] for body in request["bodies"]]
 

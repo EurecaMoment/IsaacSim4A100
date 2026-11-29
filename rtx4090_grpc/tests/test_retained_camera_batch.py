@@ -1,0 +1,142 @@
+import json
+import math
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import numpy as np
+from PIL import Image
+
+
+root = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(root))
+sys.path.insert(0, str(root.parent / "a100"))
+
+
+class RetainedCameraBatchTests(unittest.TestCase):
+    def test_one_frozen_step_for_sixteen_registered_products_and_full_evidence(self):
+        try:
+            from pxr import Sdf, Usd, UsdGeom
+        except ImportError:
+            self.skipTest("OpenUSD required")
+        from server.retained_sessions import RetainedSessions
+
+        stage = Usd.Stage.CreateInMemory()
+        subject = UsdGeom.Cube.Define(stage, "/Subject").GetPrim()
+        subject.CreateAttribute("a100sim:semanticLabel", Sdf.ValueTypeNames.String).Set("sofa")
+        original = stage.GetRootLayer().ExportToString()
+        views = [
+            {"id": f"angle-{i}", "position": [math.cos(i * math.pi / 8), math.sin(i * math.pi / 8), 1],
+             "target": [0, 0, 0], "focal_length_mm": 35, "horizontal_aperture_mm": 36}
+            for i in range(16)
+        ]
+        values = {"camera_views": views, "spp": 256, "size": 64, "annotations": True}
+        metadata = {"state": "closed", "observation": {"bodies": []}, "physics_tick": 180}
+        omni = MagicMock()
+        rep = omni.replicator.core
+        semantics = MagicMock()
+        semantics.add_labels.side_effect = lambda prim, labels: prim.CreateAttribute(
+            "testLabel", Sdf.ValueTypeNames.String).Set(labels[0])
+        products = []
+
+        def product(path, resolution):
+            self.assertTrue(stage.GetPrimAtPath(path))
+            self.assertEqual(resolution, (64, 64))
+            products.append(path)
+            return path
+
+        rep.create.render_product.side_effect = product
+        ids = np.full((64, 64), 23, dtype=np.uint32)
+        depth = np.full((64, 64), 2.5, dtype=np.float32)
+        depth[0, 0] = np.inf
+        data = {
+            "rgb": np.full((64, 64, 4), 125, np.uint8), "distance_to_image_plane": depth,
+            "distance_to_camera": np.full_like(depth, 3), "normals": np.ones((64, 64, 4), np.float32),
+            "instance_id_segmentation": {"data": ids, "info": {"idToLabels": {"23": "/Subject"}}},
+            "semantic_segmentation": {"data": ids, "info": {"idToLabels": {"23": {"class": "sofa"}}}},
+        }
+
+        def annotator(name, **kwargs):
+            reader = MagicMock()
+            reader.get_data.return_value = data[name]
+            return reader
+
+        rep.AnnotatorRegistry.get_annotator.side_effect = annotator
+
+        def frozen_step(**kwargs):
+            self.assertEqual(len(set(products)), 16)
+            self.assertEqual(kwargs, {"rt_subframes": 256, "delta_time": 0.0, "pause_timeline": True})
+            complete = MagicMock()
+            complete.done.return_value = True
+            return complete
+
+        rep.orchestrator.step_async.side_effect = frozen_step
+        modules = {"omni": omni, "omni.replicator": omni.replicator, "omni.replicator.core": rep,
+                   "omni.timeline": omni.timeline, "isaacsim.core.experimental.utils.semantics": semantics}
+        queue = MagicMock()
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, modules), patch(
+                "server.retained_sessions.asyncio.ensure_future", side_effect=lambda future: future):
+            result = RetainedSessions(Path(tmp), queue).scene_capture(stage, metadata, values, Path(tmp))
+            rep.orchestrator.step_async.assert_called_once()
+            self.assertEqual(result["physics_tick"], 180)
+            queue._shutdown_frame_render.assert_called_once()
+            self.assertEqual([frame["view_id"] for frame in result["frames"]], [v["id"] for v in views])
+            for view, frame in zip(views, result["frames"]):
+                np.testing.assert_allclose(np.asarray(frame["camera_world"])[:3, 3], view["position"], atol=1e-6)
+                self.assertAlmostEqual(frame["fov_degrees"], math.degrees(2 * math.atan(18 / 35)), places=4)
+                self.assertFalse(stage.GetPrimAtPath(frame["camera"]))
+                with Image.open(frame["image"]) as image:
+                    self.assertEqual(image.size, (64, 64))
+                    self.assertEqual(image.getpixel((0, 0)), (125, 125, 125))
+                with np.load(frame["annotations"]["arrays"]) as arrays:
+                    self.assertEqual(set(arrays.files),
+                                     {"depth_m", "range_m", "normal_world", "valid", "instance_id", "semantic_id"})
+                    self.assertEqual(arrays["instance_id"].dtype, np.uint32)
+                    np.testing.assert_array_equal(arrays["instance_id"], ids)
+                    self.assertEqual(arrays["depth_m"][0, 0], 0)
+                    self.assertEqual(arrays["depth_m"][1, 1], 2.5)
+                labels = json.loads(Path(frame["annotations"]["labels"]).read_text())
+                self.assertEqual(labels["instances"]["23"]["semantic_label"], "sofa")
+            self.assertEqual(stage.GetRootLayer().ExportToString(), original)
+            self.assertEqual(len(stage.GetSessionLayer().subLayerPaths), 0)
+
+    def test_same_snapshot_is_opened_once_and_camera_cleanup_survives_failure(self):
+        try:
+            from pxr import Usd, UsdGeom
+        except ImportError:
+            self.skipTest("OpenUSD required")
+        from server.retained_sessions import RetainedSessions
+
+        identity = "a" * 32
+        view = {"id": "left", "position": [2, 0, 1], "target": [0, 0, 0]}
+        args = {"operation": "scene.capture", "session_id": identity, "camera_views": [view]}
+        omni = MagicMock()
+        context = omni.usd.get_context.return_value
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, {"omni": omni, "omni.usd": omni.usd}):
+            home = Path(tmp) / identity
+            home.mkdir()
+            metadata = {"state": "closed", "session_id": identity, "observation": {"bodies": []}, "physics_tick": 180}
+            (home / "session.json").write_text(json.dumps(metadata))
+            stage = Usd.Stage.CreateNew(str(home / "stage.usdc"))
+            UsdGeom.Cube.Define(stage, "/Subject")
+            stage.GetRootLayer().Save()
+            context.get_stage.return_value = None
+
+            def open_stage(path):
+                context.get_stage.return_value = Usd.Stage.Open(path)
+                return True
+
+            context.open_stage.side_effect = open_stage
+            sessions = RetainedSessions(Path(tmp), MagicMock())
+            with patch.object(sessions, "_render_views", side_effect=RuntimeError("render interrupted")):
+                with self.assertRaisesRegex(RuntimeError, "render interrupted"):
+                    sessions.execute(args, Path(tmp))
+            frozen = context.get_stage.return_value
+            self.assertEqual(len(frozen.GetSessionLayer().subLayerPaths), 0)
+            with patch.object(sessions, "_render_views", side_effect=lambda st, meta, vals, out, views: {"frames": views}):
+                result = sessions.execute({**args, "camera_views": [{**view, "id": "right"}]}, Path(tmp))
+            self.assertEqual(result["frames"][0]["view_id"], "right")
+            context.open_stage.assert_called_once_with(str(home / "stage.usdc"))
+            self.assertFalse(frozen.GetPrimAtPath(result["frames"][0]["camera"]))
