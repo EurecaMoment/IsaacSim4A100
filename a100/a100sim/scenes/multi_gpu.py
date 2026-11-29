@@ -126,8 +126,17 @@ class MultiGpuCapture:
         key = (snapshot, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, metadata["session_id"],
                metadata["physics_tick"], threads)
         frames, gpu_workers = {}, {}
+        destinations = {view["id"]: directory / f"view_{i}" for i, view in enumerate(request["camera_views"])}
 
         def ready(frame):
+            prefix = destinations[frame["view_id"]]
+            if frame.get("image") != str(prefix.with_suffix(".png")):
+                raise ValueError("Incomplete or misplaced four-GPU RGB output")
+            if annotations:
+                labels = frame.get("annotations", {})
+                if (labels.get("arrays") != str(prefix) + "-annotations.npz"
+                        or labels.get("labels") != str(prefix) + "-labels.json"):
+                    raise ValueError("Incomplete or misplaced primary annotations from the owning GPU")
             frame.update(session_id=metadata["session_id"], physics_tick=metadata["physics_tick"])
             for shard in frame["gpu_shards"]:
                 gpu = shard["gpu"]

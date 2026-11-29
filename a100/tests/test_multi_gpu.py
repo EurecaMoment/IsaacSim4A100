@@ -18,6 +18,7 @@ class TestMultiGpuCapture(unittest.TestCase):
         self.instances = []
         self.second_view_finished = threading.Event()
         self.fail_rank = None
+        self.missing_annotations = False
         self.films = []
         self.patch = patch.object(multi_gpu, "GpuProcess", self.start_worker)
         self.patch.start()
@@ -35,14 +36,18 @@ class TestMultiGpuCapture(unittest.TestCase):
                 self.assertTrue(all(Path(row["linear_path"]).is_file() for row in task["shards"]))
                 self.assertEqual(sum(row["spp"] for row in task["shards"]), task["spp"])
                 self.assertEqual(gpu, "4")
-                return {"image": task["output"], "spp": task["spp"]}
+                return {"image": task["output"], "spp": task["spp"], "annotations": task["shards"][0].get("annotations", {})}
             if gpu == self.fail_rank:
                 raise ValueError("shard failed")
             row = {"gpu": gpu, "geometry_cache_hit": bool(calls), "geometry_builds": int(not calls),
                    "resident_worker_pid": int(gpu), "resident_scene_id": "s" + gpu, "geometry_cache_id": "g" + gpu,
                    "spp": task["spp"], "render_seconds": 0.001, "view_id": task["view"]["id"]}
             calls.append(task["index"])
+            prefix = str(Path(task["directory"]) / f"view_{task['index']}")
+            if task["annotations"] and task.get("rank", 0) == 0 and not self.missing_annotations:
+                row["annotations"] = {"labels": prefix + "-labels.json", "arrays": prefix + "-annotations.npz"}
             if task["strategy"] == "view_parallel":
+                row["image"] = prefix + ".png"
                 if task["index"] == 0:
                     self.assertTrue(self.second_view_finished.wait(timeout=2))
             else:
@@ -105,6 +110,14 @@ class TestMultiGpuCapture(unittest.TestCase):
         self.assertTrue(all(w.close.called for w in self.instances))
         self.assertEqual(json.loads((directory / "capture-result.json").read_bytes()), {"error": "shard failed"})
         self.assertTrue(all(not path.exists() for path in self.films))
+
+    def test_missing_owner_annotations_are_never_published(self):
+        directory = self.job("unlabeled", "sample_parallel", 1)
+        self.missing_annotations = True
+        progress = []
+        with self.assertRaisesRegex(ValueError, "primary annotations"):
+            self.capture.render(self.stage, directory, 2, progress.append)
+        self.assertEqual(progress, [])
 
     def test_validate_ownership_and_input_before_starting_cuda(self):
         for devices in ("4,4,6,7", "5,6,7", "4,5,6,GPU-123", "4,-1,6,7"):
