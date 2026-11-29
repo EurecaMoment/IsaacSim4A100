@@ -1,14 +1,15 @@
 """Four resident CUDA workers serve fresh camera jobs on a single frozen stage."""
 
-from concurrent.futures import ThreadPoolExecutor, wait
 import json
+import re
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 from queue import Queue
-import re
 from tempfile import TemporaryDirectory
 from threading import Lock
 
 from a100sim.service_queue import integer, persist
+
 from .capture_cameras import _view_definitions, validate_capture_state
 from .multi_gpu_worker import GpuProcess
 
@@ -19,16 +20,32 @@ def _gpu_ids(values):
     ids = tuple(str(value).strip() for value in values)
     if len(ids) != 4 or len({gpu.lower() for gpu in ids}) != 4:
         raise ValueError("Four distinct CUDA devices are required")
-    if not (all(re.fullmatch(r"0|[1-9][0-9]*", gpu) for gpu in ids)
-            or all(re.fullmatch(r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", gpu) for gpu in ids)):
+    if not (
+        all(re.fullmatch(r"0|[1-9][0-9]*", gpu) for gpu in ids)
+        or all(re.fullmatch(r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", gpu) for gpu in ids)
+    ):
         raise ValueError("Use four device indices or four full GPU UUIDs")
     return ids
 
 
 def _shard_info(row):
-    return {**{key: row[key] for key in ("gpu", "resident_worker_pid", "resident_scene_id", "geometry_cache_id",
-                                          "geometry_builds", "geometry_cache_hit", "render_seconds")},
-            "sample_start": row.get("sample_begin", 0), "sample_count": row["spp"], "seed": row.get("seed", 42)}
+    return {
+        **{
+            key: row[key]
+            for key in (
+                "gpu",
+                "resident_worker_pid",
+                "resident_scene_id",
+                "geometry_cache_id",
+                "geometry_builds",
+                "geometry_cache_hit",
+                "render_seconds",
+            )
+        },
+        "sample_start": row.get("sample_begin", 0),
+        "sample_count": row["spp"],
+        "seed": row.get("seed", 42),
+    }
 
 
 def _view_groups(workers, executor, tasks, ready):
@@ -49,8 +66,14 @@ def _view_groups(workers, executor, tasks, ready):
         frame = future.result()
         if index + len(workers) < len(tasks):
             submit(index + len(workers))
-        ready({**frame, "gpu_shards": [_shard_info(frame)], "fusion": "single_exposure",
-               "annotation_gpu": frame["gpu"] if tasks[index]["annotations"] else None})
+        ready(
+            {
+                **frame,
+                "gpu_shards": [_shard_info(frame)],
+                "fusion": "single_exposure",
+                "annotation_gpu": frame["gpu"] if tasks[index]["annotations"] else None,
+            }
+        )
 
 
 def _log(task, rank):
@@ -60,18 +83,30 @@ def _log(task, rank):
 def _sample_groups(workers, executor, tasks, ready):
     for task in tasks:
         with TemporaryDirectory(prefix="a100sim-linear-") as scratch:
-            pending = [executor.submit(worker.call,
-                                       {**task, "rank": rank, "linear_path": str(Path(scratch) / f"{rank}.npy")},
-                                       _log(task, rank)) for rank, worker in enumerate(workers)]
+            pending = [
+                executor.submit(
+                    worker.call,
+                    {**task, "rank": rank, "linear_path": str(Path(scratch) / f"{rank}.npy")},
+                    _log(task, rank),
+                )
+                for rank, worker in enumerate(workers)
+            ]
             # No worker may still own a film when its private directory is removed.
             wait(pending)
             shards = [future.result() for future in pending]
             output = Path(task["directory"]) / f"view_{task['index']}.png"
-            frame = workers[0].call({"operation": "merge", "shards": shards, "output": str(output),
-                                     "spp": task["spp"]}, _log(task, 0))
-            ready({**frame, "view_id": task["view"]["id"], "gpu_shards": [_shard_info(s) for s in shards],
-                   "annotation_gpu": shards[0]["gpu"] if task["annotations"] else None,
-                   "fusion": "sample_weighted_linear_rgb"})
+            frame = workers[0].call(
+                {"operation": "merge", "shards": shards, "output": str(output), "spp": task["spp"]}, _log(task, 0)
+            )
+            ready(
+                {
+                    **frame,
+                    "view_id": task["view"]["id"],
+                    "gpu_shards": [_shard_info(s) for s in shards],
+                    "annotation_gpu": shards[0]["gpu"] if task["annotations"] else None,
+                    "fusion": "sample_weighted_linear_rgb",
+                }
+            )
 
 
 class MultiGpuCapture:
@@ -123,8 +158,16 @@ class MultiGpuCapture:
             raise ValueError("annotations must be a boolean")
         threads = integer(threads if threads is not None else (self.threads or 1), "threads", 1, 1024)
         stat = snapshot.stat()
-        key = (snapshot, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, metadata["session_id"],
-               metadata["physics_tick"], threads)
+        key = (
+            snapshot,
+            stat.st_dev,
+            stat.st_ino,
+            stat.st_size,
+            stat.st_mtime_ns,
+            metadata["session_id"],
+            metadata["physics_tick"],
+            threads,
+        )
         frames, gpu_workers = {}, {}
         destinations = {view["id"]: directory / f"view_{i}" for i, view in enumerate(request["camera_views"])}
 
@@ -134,24 +177,39 @@ class MultiGpuCapture:
                 raise ValueError("Incomplete or misplaced four-GPU RGB output")
             if annotations:
                 labels = frame.get("annotations", {})
-                if (labels.get("arrays") != str(prefix) + "-annotations.npz"
-                        or labels.get("labels") != str(prefix) + "-labels.json"):
+                if (
+                    labels.get("arrays") != str(prefix) + "-annotations.npz"
+                    or labels.get("labels") != str(prefix) + "-labels.json"
+                ):
                     raise ValueError("Incomplete or misplaced primary annotations from the owning GPU")
             frame.update(session_id=metadata["session_id"], physics_tick=metadata["physics_tick"])
             for shard in frame["gpu_shards"]:
                 gpu = shard["gpu"]
                 if gpu not in gpu_workers:
-                    gpu_workers[gpu] = {k: shard[k] for k in ("gpu", "resident_worker_pid", "resident_scene_id",
-                                                              "geometry_cache_id")}
+                    gpu_workers[gpu] = {
+                        k: shard[k] for k in ("gpu", "resident_worker_pid", "resident_scene_id", "geometry_cache_id")
+                    }
                     gpu_workers[gpu]["geometry_builds"] = 0
                 gpu_workers[gpu]["geometry_builds"] += shard["geometry_builds"]
             frames[frame["view_id"]] = frame
             if on_view and annotations:
-                on_view({"session_id": metadata["session_id"], "physics_tick": metadata["physics_tick"], "frame": frame})
+                on_view(
+                    {"session_id": metadata["session_id"], "physics_tick": metadata["physics_tick"], "frame": frame}
+                )
 
-        tasks = [{"operation": "render", "directory": str(directory), "index": i, "view": view,
-                  "size": size, "spp": spp, "annotations": annotations, "strategy": strategy}
-                 for i, view in enumerate(request["camera_views"])]
+        tasks = [
+            {
+                "operation": "render",
+                "directory": str(directory),
+                "index": i,
+                "view": view,
+                "size": size,
+                "spp": spp,
+                "annotations": annotations,
+                "strategy": strategy,
+            }
+            for i, view in enumerate(request["camera_views"])
+        ]
         try:
             if self.key != key or any(w.process.poll() is not None for w in self.workers):
                 self._stop()
@@ -164,10 +222,14 @@ class MultiGpuCapture:
         except BaseException:
             self._stop()
             raise
-        result = {"session_id": metadata["session_id"], "physics_tick": metadata["physics_tick"],
-                  "frames": [frames[view["id"]] for view in request["camera_views"]],
-                  "cpu_fallback": False, "strategy": strategy,
-                  "gpu_workers": [gpu_workers[g] for g in self.gpus if g in gpu_workers],
-                  "geometry_builds": sum(g["geometry_builds"] for g in gpu_workers.values())}
+        result = {
+            "session_id": metadata["session_id"],
+            "physics_tick": metadata["physics_tick"],
+            "frames": [frames[view["id"]] for view in request["camera_views"]],
+            "cpu_fallback": False,
+            "strategy": strategy,
+            "gpu_workers": [gpu_workers[g] for g in self.gpus if g in gpu_workers],
+            "geometry_builds": sum(g["geometry_builds"] for g in gpu_workers.values()),
+        }
         persist(directory / "capture-result.json", result)
         return result

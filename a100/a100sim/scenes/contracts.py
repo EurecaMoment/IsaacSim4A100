@@ -207,8 +207,11 @@ PARAMETER_SCHEMAS: dict[str, dict[str, Any]] = {
             "size": {"type": "integer", "minimum": 64, "maximum": 2048, "default": 768},
             "spp": {"type": "integer", "minimum": 1, "maximum": 1024, "default": 32},
             "annotations": {"type": "boolean", "default": True},
-            "gpu_strategy": {"type": "string", "enum": ["view_parallel", "sample_parallel"],
-                             "description": "Four-GPU scheduling for retained camera_views."},
+            "gpu_strategy": {
+                "type": "string",
+                "enum": ["view_parallel", "sample_parallel"],
+                "description": "Four-GPU scheduling for retained camera_views.",
+            },
         },
         ["session_id"],
     ),

@@ -11,15 +11,23 @@ import numpy as np
 def sample_partition(total_spp, shard_index, shard_count, seed):
     if not all(type(n) is int for n in (total_spp, shard_index, shard_count, seed)):
         raise ValueError("Sample counts, shard index and seed must be integers")
-    if not (1 <= shard_count <= total_spp <= 1024 and 0 <= shard_index < shard_count and 0 <= seed <= 0xffffffff):
+    if not (1 <= shard_count <= total_spp <= 1024 and 0 <= shard_index < shard_count and 0 <= seed <= 0xFFFFFFFF):
         raise ValueError("Invalid sample partition or 32-bit base seed")
     begin = total_spp * shard_index // shard_count
     end = total_spp * (shard_index + 1) // shard_count
     # Every interval in this exposure gets a distinct PCG seeding input.
     # Multiplication by an odd constant permutes the 32-bit seed space.
-    stream_seed = (seed + begin * 0x9e3779b9) & 0xffffffff
-    return {"total_spp": total_spp, "shard_index": shard_index, "shard_count": shard_count,
-            "sample_begin": begin, "sample_end": end, "spp": end - begin, "base_seed": seed, "seed": stream_seed}
+    stream_seed = (seed + begin * 0x9E3779B9) & 0xFFFFFFFF
+    return {
+        "total_spp": total_spp,
+        "shard_index": shard_index,
+        "shard_count": shard_count,
+        "sample_begin": begin,
+        "sample_end": end,
+        "spp": end - begin,
+        "base_seed": seed,
+        "seed": stream_seed,
+    }
 
 
 @contextmanager
@@ -83,10 +91,29 @@ def merge_sample_shards(receipts, output_png, *, total_spp):
     encoded = bitmap.convert(mi.Bitmap.PixelFormat.RGB, mi.Struct.Type.UInt8, True)
     with _atomic_file(output_png) as file:
         Image.fromarray(np.asarray(encoded)).save(file, format="PNG", compress_level=1)
-    frame = {k: owner[k] for k in ("mode", "renderer", "render_backend", "native_rtx", "cpu_fallback",
-                                    "resolution", "camera", "camera_world", "fov_degrees",
-                                    "geometry_cache_hit", "geometry_cache_id", "geometry_builds")}
+    frame = {
+        k: owner[k]
+        for k in (
+            "mode",
+            "renderer",
+            "render_backend",
+            "native_rtx",
+            "cpu_fallback",
+            "resolution",
+            "camera",
+            "camera_world",
+            "fov_degrees",
+            "geometry_cache_hit",
+            "geometry_cache_id",
+            "geometry_builds",
+        )
+    }
     if "annotations" in owner:
         frame["annotations"] = owner["annotations"]
-    return {**frame, "image": str(Path(output_png).resolve()), "spp": total_spp, "sample_shards": streams,
-            "merge_seconds": time.perf_counter() - started}
+    return {
+        **frame,
+        "image": str(Path(output_png).resolve()),
+        "spp": total_spp,
+        "sample_shards": streams,
+        "merge_seconds": time.perf_counter() - started,
+    }

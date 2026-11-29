@@ -2,14 +2,13 @@
 
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import traceback
+from pathlib import Path
 from uuid import uuid4
 
 from .capture_worker import open_snapshot, worker_env
-
 
 REPLY = b"A100SIM_GPU_RESULT "
 
@@ -21,7 +20,10 @@ class GpuProcess:
         env.update(CUDA_VISIBLE_DEVICES=gpu, A100SIM_RENDER_VARIANT="cuda_ad_rgb", CUDA_DEVICE_ORDER="PCI_BUS_ID")
         self.process = subprocess.Popen(
             [sys.executable, "-u", "-m", __name__, str(snapshot), str(threads)],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=env,
         )
 
     def call(self, command, log):
@@ -31,7 +33,7 @@ class GpuProcess:
         with log.open("ab") as stream:
             for line in proc.stdout:
                 if line.startswith(REPLY):
-                    reply = json.loads(line[len(REPLY):])
+                    reply = json.loads(line[len(REPLY) :])
                     if "error" in reply:
                         raise RuntimeError(f"GPU {self.gpu}: {reply['error']}; see {log}")
                     return reply
@@ -63,15 +65,31 @@ def expose(stage, cache, task, metadata):
     with capture_camera_views(stage, {"camera_views": [task["view"]]}) as (paths, _):
         if task["strategy"] == "view_parallel":
             dest = prefix.with_suffix(".png")
-            result = render_stage(stage, paths[0], "mesh", dest, size=task["size"], spp=task["spp"],
-                                  annotations=task["annotations"], resident_cache=cache, seed=42)
+            result = render_stage(
+                stage,
+                paths[0],
+                "mesh",
+                dest,
+                size=task["size"],
+                spp=task["spp"],
+                annotations=task["annotations"],
+                resident_cache=cache,
+                seed=42,
+            )
             result["image"] = str(dest)
         else:
             from a100sim.usd_renderer import render_sample_shard
 
             result = render_sample_shard(
-                stage, paths[0], size=task["size"], total_spp=task["spp"], shard_index=task["rank"],
-                shard_count=4, output=task["linear_path"], seed=42, resident_cache=cache,
+                stage,
+                paths[0],
+                size=task["size"],
+                total_spp=task["spp"],
+                shard_index=task["rank"],
+                shard_count=4,
+                output=task["linear_path"],
+                seed=42,
+                resident_cache=cache,
                 annotation_prefix=prefix if task["annotations"] and task["rank"] == 0 else None,
             )
     if result["render_backend"] != "cuda_ad_rgb" or result["cpu_fallback"]:
@@ -84,8 +102,9 @@ def main():
     from a100sim.scenes.physics_state import validate_retained_poses
 
     stage = open_snapshot(sys.argv[1], int(sys.argv[2]))
-    identity = dict(gpu=os.environ["CUDA_VISIBLE_DEVICES"], resident_worker_pid=os.getpid(),
-                    resident_scene_id=uuid4().hex)
+    identity = dict(
+        gpu=os.environ["CUDA_VISIBLE_DEVICES"], resident_worker_pid=os.getpid(), resident_scene_id=uuid4().hex
+    )
     cache = {}
     validated_directory = None
     for line in sys.stdin:

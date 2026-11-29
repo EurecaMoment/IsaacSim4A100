@@ -7,8 +7,8 @@ import os
 import re
 import shutil
 import time
-from functools import partial
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 
 from a100sim.scenes.capture_cameras import validate_capture_state
@@ -109,8 +109,9 @@ class CapturePool:
             home = state.sessions.root / identity
             frozen = "camera_views" in payload
             strategy = payload.get("gpu_strategy")
-            if strategy is not None and (strategy not in ("view_parallel", "sample_parallel")
-                                         or not self.multi_gpu or not frozen):
+            if strategy is not None and (
+                strategy not in ("view_parallel", "sample_parallel") or not self.multi_gpu or not frozen
+            ):
                 raise ValueError("gpu_strategy requires a four-GPU worker and retained camera_views")
             if not frozen:
                 temporary_snapshot = home / f".capture-{job_id}.usdc"

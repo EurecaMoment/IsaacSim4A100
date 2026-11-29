@@ -188,8 +188,13 @@ class SceneBackend(SimulatorBackend):
             if not isinstance(source, dict) or set(source) != {"asset_id", "relative_path"}:
                 raise ValueError("source requires asset_id and relative_path")
             payload["source_path"] = str(self.assets.resolve(**source))
-        worker = ("retained_scenes" if operation == "scene.capture" and "camera_views" in payload
-                  and "retained_scenes" in self.settings.backend_urls else "scenes")
+        worker = (
+            "retained_scenes"
+            if operation == "scene.capture"
+            and "camera_views" in payload
+            and "retained_scenes" in self.settings.backend_urls
+            else "scenes"
+        )
         accepted = await self._request(worker, "/scene", {**payload, "operation": operation})
         job_id = accepted["id"]
         # Once accepted, retain the upstream identity and never submit it again.
