@@ -169,6 +169,21 @@ def _batch_sensor(specs, size):
     return batch
 
 
+def _ordered_mesh_scene(geometry):
+    """Give each sampler index the same emitter on independent CUDA workers."""
+    # The dictionary scene loader can reorder its children even with parallel=False.
+    # Scene builds its emitter sampling table in Properties iteration order.
+    properties = mi.Properties("scene")
+    for name in sorted(geometry):
+        if name == "type":
+            continue
+        child = geometry[name]
+        if isinstance(child, dict):
+            child = mi.load_dict({**child, "id": child.get("id", name)}, parallel=False)
+        properties[name] = child
+    return mi.Scene(properties)
+
+
 def _render_budget(backend, size, view_count, spp):
     # Bound the live CUDA film to two 1-Mpixel views. Keep room for OptiX
     # traversal, materials and the annotations on a shared device.
@@ -272,7 +287,8 @@ def render_stage(stage, camera_path, mode, output, size=512, spp=64, seed=42, ga
             dr.sync_thread()
         setup_timing["geometry_material_seconds"] = time.perf_counter() - tick
         tick = time.perf_counter()
-        compiled = mi.load_dict(geometry)
+        compiled = (_ordered_mesh_scene(geometry) if render_backend == "cuda_ad_rgb" and mode == "mesh"
+                    else mi.load_dict(geometry))
         if expected_backend != dr.JitBackend.Invalid:
             dr.sync_thread()
         setup_timing["scene_build_seconds"] = time.perf_counter() - tick

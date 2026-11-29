@@ -70,6 +70,22 @@ class SampleShardTests(unittest.TestCase):
             sample_partition(2, 1, 3, 42)
 
     @unittest.skipUnless(importlib.util.find_spec("mitsuba") and importlib.util.find_spec("pxr"),
+                         "Requires the native rendering environment")
+    def test_scene_registration_matches_light_sampling_order(self):
+        from a100sim.usd_renderer import _ordered_mesh_scene
+        import mitsuba as mi
+
+        env = {"type": "constant", "id": "Dome"}
+        panel = {"type": "rectangle", "emitter": {"type": "area"}}
+        cube = mi.load_dict({"type": "cube", "id": "AuthoredMesh"})
+        entries = [("WallPanel", panel), ("Sky", env), ("Cabinet", cube), ("CeilingPanel", panel)]
+        for children in (entries, reversed(entries)):
+            scene = _ordered_mesh_scene({"type": "scene", **dict(children)})
+            self.assertEqual([shape.id() for shape in scene.shapes()], ["AuthoredMesh", "CeilingPanel", "WallPanel"])
+            self.assertEqual([e.get_shape().id() if e.get_shape() else e.id() for e in scene.emitters()],
+                             ["CeilingPanel", "Dome", "WallPanel"])
+
+    @unittest.skipUnless(importlib.util.find_spec("mitsuba") and importlib.util.find_spec("pxr"),
                          "Requires the native Bitmap encoder and USD renderer")
     def test_one_gpu_and_four_gpu_use_identical_streams_and_weighted_native_encoding(self):
         from a100sim import usd_renderer
