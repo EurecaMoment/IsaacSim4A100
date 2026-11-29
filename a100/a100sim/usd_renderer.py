@@ -11,6 +11,7 @@ import math
 import os
 import time
 from pathlib import Path
+from uuid import uuid4
 
 import drjit as dr
 import mitsuba as mi
@@ -180,7 +181,7 @@ def _render_budget(backend, size, view_count, spp):
 
 
 def render_stage(stage, camera_path, mode, output, size=512, spp=64, seed=42, gaussian_gain=1.0,
-                 annotations=False, cameras=None, individual_views=False, on_view=None):
+                 annotations=False, cameras=None, individual_views=False, on_view=None, resident_cache=None):
     if mi.variant() not in {"cuda_ad_rgb", "llvm_ad_rgb", "scalar_rgb"}:
         raise RuntimeError("Render variant must be cuda_ad_rgb, llvm_ad_rgb, or scalar_rgb")
     expected_backend = {
@@ -211,32 +212,44 @@ def render_stage(stage, camera_path, mode, output, size=512, spp=64, seed=42, ga
     fov = math.degrees(
         2 * math.atan(float(camera.GetHorizontalApertureAttr().Get()) / (2 * float(camera.GetFocalLengthAttr().Get())))
     )
-    scene = {
-        "type": "scene",
-        "integrator": {"type": "a100_hybrid_path" if mode == "gaussian" else "path", "max_depth": 6},
-        "sensor": {
-            "type": "perspective",
-            "fov": fov,
-            "fov_axis": "x",
-            "to_world": mi.ScalarTransform4f.look_at(
-                origin=origin, target=origin - camera_world[:3, 2], up=camera_world[:3, 1]
-            ),
-            "film": {
-                "type": "hdrfilm",
-                "width": size,
-                "height": size,
-                "pixel_format": "rgb",
-                "rfilter": {"type": "box"},
-            },
-        },
+    base_sensor = {
+        "type": "perspective", "fov": fov, "fov_axis": "x",
+        "to_world": mi.ScalarTransform4f.look_at(
+            origin=origin, target=origin - camera_world[:3, 2], up=camera_world[:3, 1]),
+        "film": {"type": "hdrfilm", "width": size, "height": size, "pixel_format": "rgb",
+                 "rfilter": {"type": "box"}},
     }
     group_size, pass_spp = _render_budget(render_backend, size, len(cameras) if cameras is not None else 1, spp)
+    integrator_config = {"type": "a100_hybrid_path" if mode == "gaussian" else "path", "max_depth": 6}
     if pass_spp < spp:
-        scene["integrator"]["samples_per_pass"] = pass_spp
+        integrator_config["samples_per_pass"] = pass_spp
     if mode == "gaussian":
-        scene["integrator"]["max_events"] = 512
-        scene["integrator"]["gaussian_gain"] = float(gaussian_gain)
-    sources = add_stage_geometry(scene, stage, mode, cache)
+        integrator_config.update(max_events=512, gaussian_gain=float(gaussian_gain))
+    integrator = mi.load_dict(integrator_config)
+    # Only the immutable stage owns this entry. Keep input sensors, films,
+    # samplers and request-specific integrators outside its lifetime.
+    resident = resident_cache if resident_cache is not None else {}
+    geometry_hit = (resident.get("stage") is stage and resident.get("backend") == render_backend
+                    and resident.get("mode") == mode)
+    setup_timing = {"geometry_material_seconds": 0.0, "scene_build_seconds": 0.0, "surface_ids_seconds": 0.0}
+    if not geometry_hit:
+        resident.clear()
+        tick = time.perf_counter()
+        geometry = {"type": "scene"}
+        sources = add_stage_geometry(geometry, stage, mode, cache)
+        if expected_backend != dr.JitBackend.Invalid:
+            dr.sync_thread()
+        setup_timing["geometry_material_seconds"] = time.perf_counter() - tick
+        tick = time.perf_counter()
+        compiled = mi.load_dict(geometry)
+        if expected_backend != dr.JitBackend.Invalid:
+            dr.sync_thread()
+        setup_timing["scene_build_seconds"] = time.perf_counter() - tick
+        resident.update(stage=stage, backend=render_backend, mode=mode, scene=compiled, sources=sources,
+                        geometry_cache_id=uuid4().hex)
+    scene, sources = resident["scene"], resident["sources"]
+    geometry_metrics = {"geometry_cache_hit": geometry_hit, "geometry_builds": int(not geometry_hit),
+                        "geometry_cache_id": resident["geometry_cache_id"]}
     camera_specs = None
     if cameras is not None:
         camera_specs = []
@@ -247,25 +260,33 @@ def render_stage(stage, camera_path, mode, output, size=512, spp=64, seed=42, ga
             matrix = world_matrix(selected.GetPrim(), cache)
             angle = math.degrees(2 * math.atan(float(selected.GetHorizontalApertureAttr().Get()) /
                                                (2 * float(selected.GetFocalLengthAttr().Get()))))
-            sensor = {**scene["sensor"], "fov": angle, "to_world": mi.ScalarTransform4f.look_at(
+            sensor = {**base_sensor, "fov": angle, "to_world": mi.ScalarTransform4f.look_at(
                 origin=matrix[:3, 3], target=matrix[:3, 3] - matrix[:3, 2], up=matrix[:3, 1])}
             camera_specs.append((path, matrix, angle, sensor))
-        if not individual_views or len(camera_specs) > 1:
-            scene["sensor"] = _batch_sensor(camera_specs[:group_size], size)
-    scene = mi.load_dict(scene)
     surface_ids = None
     if annotations:
-        from .annotations import prepare_surface_ids
-        surface_ids = prepare_surface_ids(scene, stage, sources)
+        if "surface_ids" not in resident:
+            tick = time.perf_counter()
+            from .annotations import prepare_surface_ids
+            resident["surface_ids"] = prepare_surface_ids(scene, stage, sources)
+            if expected_backend != dr.JitBackend.Invalid:
+                dr.sync_thread()
+            setup_timing["surface_ids_seconds"] = time.perf_counter() - tick
+        surface_ids = resident["surface_ids"]
     setup_seconds = time.perf_counter() - started
+    setup_timing["other_setup_seconds"] = setup_seconds - sum(setup_timing.values())
+    geometry_metrics["setup_timing"] = setup_timing
     def write_view(camera_path, camera_world, fov, sensor, output, setup_seconds):
         tick = time.perf_counter()
-        image = mi.render(scene, sensor=sensor, spp=spp, seed=seed)
+        image = mi.render(scene, sensor=sensor, integrator=integrator, spp=spp, seed=seed)
         dr.eval(image)
         dr.sync_thread()
         render_seconds = time.perf_counter() - tick
         output.parent.mkdir(parents=True, exist_ok=True)
+        t_write = time.perf_counter()
         mi.util.write_bitmap(str(output), image, write_async=False)
+        write_seconds = time.perf_counter() - t_write
+        annotation_started = time.perf_counter()
         annotation_result = None
         if annotations:
             from .annotations import capture_primary_surfaces
@@ -273,6 +294,9 @@ def render_stage(stage, camera_path, mode, output, size=512, spp=64, seed=42, ga
             annotation_result = capture_primary_surfaces(scene, stage, sources, camera_world, output.with_suffix(""),
                                                          sensor=sensor, surface_ids=surface_ids)
         return {
+            **geometry_metrics,
+            "write_seconds": write_seconds,
+            "annotation_seconds": time.perf_counter() - annotation_started if annotations else 0.0,
             "mode": mode,
             "renderer": renderer,
             "render_backend": render_backend,
@@ -292,36 +316,43 @@ def render_stage(stage, camera_path, mode, output, size=512, spp=64, seed=42, ga
         }
 
     output = Path(output)
-    if individual_views and len(camera_specs) == 1:
-        frames = []
-        for index, (path, matrix, angle, config) in enumerate(camera_specs):
-            sensor = scene.sensors()[0] if index == 0 else mi.load_dict(config)
-            frame = write_view(path, matrix, angle, sensor, output / f"view_{index}.png",
-                               setup_seconds if index == 0 else 0.0)
-            frames.append(frame)
-            if on_view is not None:
-                on_view(index, frame)
-        return {"frames": frames, "geometry_builds": 1, "render_launches": 1, "camera_parallelism": 1}
-    if camera_specs is None:
-        return write_view(camera_path, camera_world, fov, scene.sensors()[0], output, setup_seconds)
+    if camera_specs is None or (individual_views and len(camera_specs) == 1):
+        if camera_specs is None:
+            return write_view(camera_path, camera_world, fov, mi.load_dict(base_sensor), output, setup_seconds)
+        path, matrix, angle, config = camera_specs[0]
+        frame = write_view(path, matrix, angle, mi.load_dict(config), output / "view_0.png", setup_seconds)
+        group = {"first_camera_index": 0, "camera_count": 1, "samples_per_pass": pass_spp, "spp": spp,
+                 "render_seconds": frame["render_seconds"], "rgb_output_seconds": frame["write_seconds"],
+                 "annotation_seconds": frame["annotation_seconds"], "ready_seconds": time.perf_counter() - started}
+        if on_view is not None:
+            on_view(0, frame)
+        return {**geometry_metrics, "frames": [frame], "render_launches": 1, "camera_parallelism": 1,
+                "setup_seconds": setup_seconds, "render_seconds": frame["render_seconds"],
+                "annotation_seconds": frame["annotation_seconds"], "render_groups": [group]}
     output.mkdir(parents=True, exist_ok=True)
-    frames = []
+    frames, groups = [], []
     render_seconds = annotation_seconds = 0.0
     for start in range(0, len(camera_specs), group_size):
         specs = camera_specs[start:start + group_size]
         # Additional sensors render against the same scene and acceleration structure.
-        sensor = scene.sensors()[0] if start == 0 else mi.load_dict(_batch_sensor(specs, size))
+        sensor = mi.load_dict(_batch_sensor(specs, size))
         tick = time.perf_counter()
-        image = mi.render(scene, sensor=sensor, spp=spp, seed=seed)
+        image = mi.render(scene, sensor=sensor, integrator=integrator, spp=spp, seed=seed)
         dr.eval(image)
         dr.sync_thread()
-        render_seconds += time.perf_counter() - tick
+        group_render = time.perf_counter() - tick
+        render_seconds += group_render
+        tick = time.perf_counter()
         pixels = np.asarray(image).copy()
+        group_output = time.perf_counter() - tick
+        group_annotations = 0.0
         del image
         for local_index, (path, matrix, angle, sensor_config) in enumerate(specs):
             index = start + local_index
             destination = output / (f"view_{index}.png" if individual_views else f"camera-{index:03d}.png")
+            tick = time.perf_counter()
             mi.util.write_bitmap(str(destination), pixels[:, local_index * size:(local_index + 1) * size], write_async=False)
+            group_output += time.perf_counter() - tick
             annotation_result = None
             if annotations:
                 from .annotations import capture_primary_surfaces
@@ -329,7 +360,7 @@ def render_stage(stage, camera_path, mode, output, size=512, spp=64, seed=42, ga
                 annotation_result = capture_primary_surfaces(
                     scene, stage, sources, matrix, destination.with_suffix(""),
                     sensor=mi.load_dict(sensor_config), surface_ids=surface_ids)
-                annotation_seconds += time.perf_counter() - tick
+                group_annotations += time.perf_counter() - tick
             frames.append({"image": destination.name if individual_views else str(destination),
                            "camera": path, "camera_world": matrix.tolist(),
                            "fov_degrees": angle, "resolution": [size, size], "spp": spp,
@@ -338,9 +369,13 @@ def render_stage(stage, camera_path, mode, output, size=512, spp=64, seed=42, ga
                            **({"annotations": annotation_result} if annotation_result else {})})
             if on_view is not None:
                 on_view(index, frames[-1])
-    return {"frames": frames, "setup_seconds": setup_seconds, "render_seconds": render_seconds,
+        annotation_seconds += group_annotations
+        groups.append({"first_camera_index": start, "camera_count": len(specs), "samples_per_pass": pass_spp, "spp": spp,
+                       "render_seconds": group_render, "rgb_output_seconds": group_output,
+                       "annotation_seconds": group_annotations, "ready_seconds": time.perf_counter() - started})
+    return {**geometry_metrics, "frames": frames, "setup_seconds": setup_seconds, "render_seconds": render_seconds,
             "annotation_seconds": annotation_seconds, "camera_parallelism": group_size,
-            "geometry_builds": 1, "render_launches": math.ceil(len(camera_specs) / group_size), "usd_sources": sources,
+            "render_groups": groups, "render_launches": math.ceil(len(camera_specs) / group_size), "usd_sources": sources,
             "renderer": renderer, "render_backend": render_backend,
             "native_rtx": False, "cpu_fallback": cpu_fallback}
 

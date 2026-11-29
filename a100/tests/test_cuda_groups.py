@@ -59,3 +59,48 @@ class RenderGroupTests(unittest.TestCase):
         self.assertEqual(result["geometry_builds"], 1)
         self.assertEqual(result["render_launches"], 2)
         self.assertEqual(result["camera_parallelism"], 2)
+
+    @unittest.skipUnless(os.environ.get("A100SIM_RENDER_VARIANT") == "cuda_ad_rgb",
+                         "Requires an available CUDA/OptiX device")
+    def test_resident_stage_renders_new_pose_and_request_settings(self):
+        import mitsuba as mi
+        import numpy as np
+        from PIL import Image
+        from pxr import Usd, UsdGeom, UsdLux
+        from a100sim.usd_renderer import render_stage
+
+        def make_stage():
+            stage = Usd.Stage.CreateInMemory()
+            UsdGeom.Cube.Define(stage, "/Box")
+            UsdLux.DomeLight.Define(stage, "/Light").CreateIntensityAttr(1)
+            for i in range(2):
+                camera = UsdGeom.Camera.Define(stage, f"/View{i}")
+                camera.AddTranslateOp().Set((1.5 * i, 0, 7))
+            return stage
+
+        stage, cache = make_stage(), {}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(mi, "render", wraps=mi.render) as exposures:
+            def capture(name, scene, paths, size, spp, annotated):
+                directory = Path(tmp) / name
+                directory.mkdir()
+                result = render_stage(scene, paths[0], "mesh", directory, size=size, spp=spp,
+                                      annotations=annotated, cameras=paths, individual_views=True,
+                                      resident_cache=cache)
+                with Image.open(directory / result["frames"][0]["image"]) as file:
+                    rgb = np.array(file)
+                self.assertEqual(rgb.shape[:2], (size, size))
+                self.assertEqual(result["render_groups"][0]["spp"], spp)
+                self.assertEqual("annotations" in result["frames"][0], annotated)
+                return result, rgb
+
+            cold, a = capture("cold", stage, ["/View0"], 64, 2, False)
+            warm, b = capture("warm", stage, ["/View1"], 64, 7, True)
+            resized, _ = capture("resized", stage, ["/View1", "/View0"], 72, 9, False)
+            other, _ = capture("other", make_stage(), ["/View1"], 64, 3, True)
+            self.assertFalse(np.array_equal(a, b))
+            self.assertEqual(exposures.call_count, 4)
+        self.assertEqual([r["geometry_builds"] for r in (cold, warm, resized, other)], [1, 0, 0, 1])
+        self.assertFalse(cold["geometry_cache_hit"])
+        self.assertTrue(warm["geometry_cache_hit"])
+        self.assertEqual(cold["geometry_cache_id"], resized["geometry_cache_id"])
+        self.assertNotEqual(cold["geometry_cache_id"], other["geometry_cache_id"])
