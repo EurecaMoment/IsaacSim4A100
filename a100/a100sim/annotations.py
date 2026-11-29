@@ -30,7 +30,10 @@ def prepare_surface_ids(scene: Any, stage: Any, sources: list[dict[str, Any]]) -
     classes, labels, scalar_ids = {"unlabeled": 0}, {}, {}
     length = int(identifiers.max()) + 1 if len(identifiers) else 1
     instance_lut, semantic_lut = np.zeros(length, np.uint32), np.zeros(length, np.uint32)
-    for number, (identifier, shape) in enumerate(zip(identifiers, shapes), start=1):
+    # ShapePtr registry IDs are process-local. Persist public IDs in USD shape order
+    # so that all four resident renderers label the same object identically.
+    ordered_shapes = sorted(zip(identifiers, shapes), key=lambda item: item[1].id())
+    for number, (identifier, shape) in enumerate(ordered_shapes, start=1):
         path = by_identifier.get(shape.id())
         if path is None:
             raise RuntimeError(f"Unable to map rendered shape to USD: {shape.id()}")
