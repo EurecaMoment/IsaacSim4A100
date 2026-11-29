@@ -261,3 +261,7 @@ class RetainedCameraBatchTests(unittest.TestCase):
             self.assertEqual(result["frames"][0]["view_id"], "right")
             context.open_stage.assert_called_once_with(str(home / "stage.usdc"))
             self.assertFalse(frozen.GetPrimAtPath(result["frames"][0]["camera"]))
+
+
+if __name__ == "__main__":
+    unittest.main()
