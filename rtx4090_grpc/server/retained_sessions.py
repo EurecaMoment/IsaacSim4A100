@@ -9,6 +9,7 @@ import os
 import time
 import zipfile
 from pathlib import Path
+from uuid import uuid4
 
 import numpy as np
 from pxr import Gf, Sdf, Usd, UsdGeom, UsdLux, UsdShade
@@ -282,8 +283,16 @@ class RetainedSessions(Sessions):
         try:
             cameras = [view["camera"] for view in views]
             for camera in ([cameras] if tiled else cameras):
-                product = (rep.create.render_product_tiled(camera, (size, size), force_new=True) if tiled else
-                           rep.create.render_product(camera, (size, size)))
+                if tiled:
+                    import carb
+
+                    product = rep.create.render_product_tiled(camera, (size, size), name=f"Retained_{uuid4().hex}")
+                    # The factory switches to auto tile sizing. Set the actual size for this
+                    # atlas so Hydra can change grid layout across captures of the same stage.
+                    carb.settings.get_settings().set_int("/rtx/viewTile/resolution/0", size)
+                    carb.settings.get_settings().set_int("/rtx/viewTile/resolution/1", size)
+                else:
+                    product = rep.create.render_product(camera, (size, size))
                 annotators = {}
                 products.append({"product": product, "annotators": annotators})
                 for key, name in names.items():
@@ -343,6 +352,8 @@ class RetainedSessions(Sessions):
             written = time.monotonic()
         finally:
             self.queue._shutdown_frame_render({"products": products})
+            if tiled:
+                self.queue.app.update()
         timing = {"first_view": start, "views": len(views), "render_products": len(products), "tiled": tiled,
                   "aov_device": settings["aov_device"], "render_start_unix": render_start_unix,
                   "observed_subframes": segments, "after_last_sample_seconds": rendered - mark,
