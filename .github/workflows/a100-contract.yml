@@ -46,3 +46,5 @@ jobs:
           python rtx4090_grpc/tests/test_job_manager.py
           python rtx4090_grpc/tests/test_views.py
           python rtx4090_grpc/tests/test_retained_lights.py
+          PYTHONPATH=.:a100:a100/tests python -m unittest -v test_capture_cameras test_capture_pool
+          python rtx4090_grpc/tests/test_retained_camera_batch.py
