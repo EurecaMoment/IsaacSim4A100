@@ -20,7 +20,7 @@ from urllib.request import Request, urlopen
 
 import grpc
 from a100sim.network import require_worker_url
-from a100sim.rpc.backend import RegisteredOperation, SimulatorBackend
+from a100sim.rpc.backend import RegisteredOperation, SimulatorBackend, simulation_progress
 from a100sim.rpc.config import Settings
 from a100sim.rpc.errors import ServiceError
 from a100sim.rpc.storage import AssetStore
@@ -193,7 +193,8 @@ class SceneBackend(SimulatorBackend):
         persist(directory / "scene-worker.json", receipt)
         try:
             async with asyncio.timeout(OBSERVATION_TIMEOUT_SECONDS):
-                return await self._observe_scene(job_id)
+                publish = simulation_progress.get() if operation == "scene.capture" and "camera_views" in payload else None
+                return await self._observe_scene(job_id, publish)
         except TimeoutError as error:
             persist(directory / "scene-worker.json", {**receipt, "observation": "deadline_exceeded", "retained": True})
             raise ServiceError(
@@ -207,17 +208,19 @@ class SceneBackend(SimulatorBackend):
             persist(directory / "scene-worker.json", {**receipt, "observation": "cancelled", "retained": True})
             raise
 
-    async def _observe_scene(self, job_id: str) -> dict[str, Any]:
+    async def _observe_scene(self, job_id: str, publish=None) -> dict[str, Any]:
         """Retry transient status reads only, within the caller's observation budget."""
         deadline = time.monotonic() + OBSERVATION_TIMEOUT_SECONDS
         retry_delay = 0.25
+        published_count = 0
         while time.monotonic() < deadline:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
             try:
                 value = await self._request(
-                    "scenes", "/jobs/" + job_id + "?wait_ms=1000", timeout=min(POLL_TIMEOUT_SECONDS, remaining)
+                    "scenes", f"/jobs/{job_id}?wait_ms=1000" + (f"&after_views={published_count}" if publish else ""),
+                    timeout=min(POLL_TIMEOUT_SECONDS, remaining)
                 )
             except ServiceError as error:
                 if error.code not in TRANSIENT_OBSERVATION_CODES:
@@ -228,6 +231,10 @@ class SceneBackend(SimulatorBackend):
                 retry_delay = min(2.0, retry_delay * 2)
                 continue
             retry_delay = 0.25
+            ready = value.get("ready_capture")
+            if publish and ready and len(ready["frames"]) > published_count:
+                await publish({"ready_capture": ready, "worker_id": job_id})
+                published_count = len(ready["frames"])
             if value["state"] == "succeeded":
                 return value["result"]
             if value["state"] in {"failed", "interrupted"}:

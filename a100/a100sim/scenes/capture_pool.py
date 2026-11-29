@@ -112,11 +112,12 @@ class CapturePool:
                 self.pending.add(job_id)
             cameras = payload.get("camera_views", payload.get("cameras"))
             camera_count = len(cameras) if isinstance(cameras, list) else 0
-            self.executor.submit(self.run, job_id, snapshot, temporary_snapshot, camera_count)
+            progressive = "camera_views" in payload and payload.get("annotations", True)
+            self.executor.submit(self.run, job_id, snapshot, temporary_snapshot, camera_count, progressive)
         except Exception as exc:
             self.finish(job_id, temporary_snapshot, None, exc)
 
-    def run(self, job_id, snapshot, temporary_snapshot, camera_count):
+    def run(self, job_id, snapshot, temporary_snapshot, camera_count, progressive=False):
         state = self.state
         result, error = None, None
         try:
@@ -130,7 +131,19 @@ class CapturePool:
                     state="running", started_at=now, queue_seconds=now - record["queued_at"], capture_threads=threads
                 )
                 persist(state.output / job_id / "job.json", record)
-            result = render_snapshot(snapshot, state.output / job_id, threads)
+            directory = state.output / job_id
+            if progressive:
+                def publish(event):
+                    with state.changed:
+                        record = state.status(job_id)
+                        ready = record.setdefault("ready_capture", {"session_id": event["session_id"],
+                                                  "physics_tick": event["physics_tick"], "frames": []})
+                        ready["frames"].append(event["frame"])
+                        persist(directory / "job.json", record)
+                        state.changed.notify_all()
+                result = render_snapshot(snapshot, directory, threads, publish)
+            else:
+                result = render_snapshot(snapshot, directory, threads)
         except Exception as exc:
             error = exc
         finally:
@@ -146,6 +159,7 @@ class CapturePool:
                 self.allocations.pop(job_id, None)
                 now = time.time()
                 record = state.status(job_id)
+                record.pop("ready_capture", None)
                 if error is None:
                     record.update(state="succeeded", result=result)
                     state.completed += 1

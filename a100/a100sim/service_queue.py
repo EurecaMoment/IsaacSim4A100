@@ -77,7 +77,7 @@ class JobQueue:
             try:
                 record = json.loads(path.read_text())
                 if record.get("state") in {"queued", "running"}:
-                    if path.parent.name in allowed:
+                    if path.parent.name in allowed and not record.get("ready_capture"):
                         payload = json.loads((path.parent / "request.json").read_text())
                         if record["state"] == "queued" or payload.get("operation") == "scene.capture":
                             resume.append((record["queued_at"], path, record, payload))
@@ -209,9 +209,12 @@ def start_http(state, host, port, submit_route):
                     job_id = parsed.path[len("/jobs/"):]
                     parameters = parse_qs(parsed.query)
                     wait_ms = integer(parameters.get("wait_ms", [0])[0], "wait_ms", 0, 30000)
+                    after_views = parameters.get("after_views")
+                    after = integer(after_views[0], "after_views", 0, 32) if after_views else None
                     with state.changed:
                         value = state.status(job_id)
-                        if value and value["state"] in {"queued", "running"} and wait_ms:
+                        changed = value and after is not None and len(value.get("ready_capture", {}).get("frames", [])) > after
+                        if value and value["state"] in {"queued", "running"} and wait_ms and not changed:
                             state.changed.wait_for(
                                   lambda: state.status(job_id) != value,
                                 timeout=wait_ms / 1000,

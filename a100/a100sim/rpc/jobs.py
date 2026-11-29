@@ -11,6 +11,7 @@ import sqlite3
 import time
 import uuid
 from collections.abc import AsyncIterator
+from functools import partial
 from typing import Any
 
 import grpc
@@ -225,6 +226,39 @@ class JobManager:
             with self.database:
                 self.database.execute("DELETE FROM jobs WHERE id = ?", (record["job_id"],))
 
+    async def _publish_capture(self, record, value):
+        """Snapshot completed views before adding their handles to the observable job revision."""
+        ready = value["ready_capture"]
+        args = self.tasks[record["job_id"]].arguments
+        if ready["session_id"] != args["session_id"]:
+            raise ValueError("Capture publication belongs to another scene")
+        old = record.get("result", {})
+        if old and ready["physics_tick"] != old["physics_tick"]:
+            raise ValueError("Capture publication changed physics tick")
+        done = len(old.get("frames", []))
+        fresh = ready["frames"][done:]
+        if not fresh:
+            return
+        expected = args["camera_views"]
+        for index, frame in enumerate(fresh, done):
+            if frame.get("view_id") != expected[index]["id"] or not frame.get("camera_world") or not frame.get("fov_degrees"):
+                raise ValueError("Invalid capture view or calibration")
+            for path, filename in ((frame["image"], f"view_{index}.png"),
+                                   (frame["annotations"]["arrays"], f"view_{index}-annotations.npz"),
+                                   (frame["annotations"]["labels"], f"view_{index}-labels.json")):
+                output = self.artifacts.validate(path)
+                if output.name != filename or output.parent.name != value["worker_id"] or output.stat().st_size == 0:
+                    raise ValueError("Incomplete or misplaced capture artifact")
+        directory = self.settings.state_root / "downloads" / record["job_id"]
+        existing = record.get("artifacts", [])
+        partial, artifacts = await asyncio.to_thread(self.artifacts.snapshot, {"frames": fresh}, directory, existing)
+        result = {"session_id": ready["session_id"], "physics_tick": ready["physics_tick"],
+                  "frames": old.get("frames", []) + partial["frames"]}
+        async with self.changed:
+            self._update(record, result=result, artifacts=existing + artifacts, published_frame_count=len(result["frames"]),
+                         phase="rendering", frames_done=len(result["frames"]), frames_total=len(expected))
+            self.changed.notify_all()
+
     async def _work(self) -> None:
         while True:
             identity = await self.queue.get()
@@ -248,7 +282,12 @@ class JobManager:
                             self._update(record, **fields)
                             self.changed.notify_all()
 
-                token = simulation_progress.set(progress if record.get("unified") else None)
+                task = self.tasks[identity]
+                callback = progress if record.get("unified") else None
+                if (record.get("snapshot_artifacts") and task.operation == "extension.scene.capture"
+                        and task.arguments.get("camera_views") and task.arguments.get("annotations", True)):
+                    callback = partial(self._publish_capture, record)
+                token = simulation_progress.set(callback)
                 try:
                     result, backend_timings = await self.backend.execute(
                         self.tasks[identity], self.settings.state_root / "workflows" / identity
@@ -265,8 +304,14 @@ class JobManager:
                     self.changed.notify_all()
                 if record.get("unified") or record.get("snapshot_artifacts"):
                     cleaned, artifacts = await asyncio.to_thread(
-                        self.artifacts.snapshot, result, self.settings.state_root / "downloads" / identity
+                        self.artifacts.snapshot, result, self.settings.state_root / "downloads" / identity,
+                        record.get("artifacts", [])
                     )
+                    if record.get("published_frame_count"):
+                        ready = record["result"]
+                        if (ready["session_id"] != cleaned["session_id"] or ready["physics_tick"] != cleaned["physics_tick"]
+                                or ready["frames"] != cleaned["frames"][:len(ready["frames"])]):
+                            raise ValueError("Final capture disagrees with published camera receipts")
                 else:
                     cleaned, artifacts = await asyncio.to_thread(self.artifacts.collect, result)
                 timings.update(backend_timings)
@@ -277,8 +322,9 @@ class JobManager:
                         self._update(record, state="INTERRUPTED", finished_at=time.time(),
                                      failure={"code": "CANCELLED", "message": "Cancelled by client"})
                     else:
+                        final_counts = {"frames_done": len(cleaned["frames"])} if record.get("published_frame_count") else {}
                         self._update(record, state="SUCCEEDED", result=cleaned, artifacts=artifacts, timings=timings,
-                                     finished_at=time.time())
+                                     finished_at=time.time(), **final_counts)
                     self.changed.notify_all()
             except asyncio.CancelledError:
                 raise

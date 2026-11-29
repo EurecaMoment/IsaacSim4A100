@@ -117,7 +117,7 @@ class ArtifactStore:
             raise ServiceError(grpc.StatusCode.PERMISSION_DENIED, "Artifact is outside the configured result roots")
         return path
 
-    def snapshot(self, result: dict[str, Any], directory: Path):
+    def snapshot(self, result: dict[str, Any], directory: Path, published=()):
         """Publish a private, stable copy of a simulation's outputs for transfer and acknowledgement."""
         cleaned, manifest = self.collect(result)
         if not manifest:
@@ -133,9 +133,14 @@ class ArtifactStore:
                 manifest.append({"artifact_id": hashlib.sha256(str(path).encode()).hexdigest()[:32],
                                  "name": path.name, "path": str(path),
                                  "media_type": mimetypes.guess_type(path.name)[0] or "application/octet-stream"})
-        directory.mkdir(parents=True)
+        previous = {item["artifact_id"]: item for item in published}
+        directory.mkdir(parents=True, exist_ok=bool(previous))
+        created = []
         try:
             for item in manifest:
+                if item["artifact_id"] in previous:
+                    item.update(previous[item["artifact_id"]])
+                    continue
                 path = self.validate(item["path"])
                 relative = path.relative_to(source_root)
                 target = directory / relative
@@ -143,6 +148,7 @@ class ArtifactStore:
                 digest = hashlib.sha256()
                 size = 0
                 with path.open("rb") as source, target.open("xb") as output:
+                    created.append(target)
                     while block := source.read(1024 * 1024):
                         output.write(block)
                         digest.update(block)
@@ -150,7 +156,11 @@ class ArtifactStore:
                 item.update(path=str(target), relative_path=f"{directory.name}/{relative.as_posix()}",
                             size_bytes=size, sha256=digest.hexdigest())
         except BaseException:
-            shutil.rmtree(directory)
+            if previous:
+                for target in created:
+                    target.unlink(missing_ok=True)
+            else:
+                shutil.rmtree(directory)
             raise
         return cleaned, manifest
 

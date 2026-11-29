@@ -13,6 +13,7 @@ import time
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 try:
     import grpc
@@ -164,6 +165,76 @@ class GrpcContractTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(grpc.aio.AioRpcError) as gone:
             await self.client.DownloadArtifact(download, **args).read()
         self.assertEqual(gone.exception.code(), grpc.StatusCode.NOT_FOUND)
+
+    async def test_running_scene_views_cross_http_and_grpc_before_the_last_writer_finishes(self):
+        from a100sim.rpc.scenes import SceneBackend
+        from a100sim.service_queue import persist
+
+        worker = JobQueue(self.root / "results")
+        worker.ready = True
+        http = start_http(worker, "127.0.0.1", 0, "/scene")
+        release_writer = threading.Event()
+        session = "c" * 32
+        def render(payload, directory):
+            result = {"session_id": session, "physics_tick": 180, "frames": []}
+            for index, name in enumerate(("front", "back")):
+                image = directory / f"view_{index}.png"
+                image.write_bytes(name.encode())
+                if index == 1 and not release_writer.wait(10):
+                    raise TimeoutError("Test did not read the first view")
+                arrays = directory / f"view_{index}-annotations.npz"
+                labels = directory / f"view_{index}-labels.json"
+                arrays.write_bytes(b"completed arrays")
+                labels.write_bytes(b"{}")
+                result["frames"].append({"view_id": name, "camera_world": [[1]], "fov_degrees": 45,
+                                         "image": str(image), "annotations": {"arrays": str(arrays), "labels": str(labels)}})
+                with worker.changed:
+                    record = worker.status(directory.name)
+                    persist(directory / "job.json", {**record, "ready_capture": result})
+                    worker.changed.notify_all()
+            return {"result": result}
+        worker.process = render
+        thread = threading.Thread(target=lambda: worker.run_one(worker.jobs.get(timeout=5)))
+        thread.start()
+        url = f"http://127.0.0.1:{http.server_address[1]}"
+        with patch.dict(os.environ, A100SIM_SCENE_URL=url):
+            backend = SceneBackend(self.settings)
+        await backend.start()
+        self.backend.execute = backend.execute
+        options = {"metadata": self.metadata, "timeout": 5}
+        try:
+            args = {"session_id": session, "camera_views": [{"id": "front"}, {"id": "back"}]}
+            handle = await self.submit("stream-retained", extension=native.ExtensionRequest(operation="scene.capture", arguments=args))
+            request = shared.GetJobRequest(job_id=handle.id)
+            watch = self.client.WatchJob(request, **options)
+            async for early in watch:
+                if early.artifacts:
+                    break
+            self.assertEqual(early.native_job.state, native.RUNNING)
+            self.assertEqual(len(early.artifacts), 3)
+            frame = early.native_job.result["frames"][0]
+            self.assertEqual(frame["view_id"], "front")
+            download = shared.DownloadArtifactRequest(job_id=handle.id, artifact_id=frame["image"].removeprefix("artifact://"))
+            self.assertEqual(b"".join([c.data async for c in self.client.DownloadArtifact(download, **options)]), b"front")
+            with self.assertRaises(grpc.aio.AioRpcError) as too_early:
+                await self.client.AckJob(shared.AckJobRequest(job_id=handle.id), **options)
+            self.assertEqual(too_early.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+            watch.cancel()
+            release_writer.set()
+            later = [job async for job in self.client.WatchJob(
+                shared.GetJobRequest(job_id=handle.id, after_revision=early.native_job.revision), **options)]
+            final = later[-1]
+            self.assertEqual(final.native_job.state, native.SUCCEEDED, str(final.native_job.failure))
+            self.assertEqual(len(final.artifacts), 6)
+            self.assertEqual(final.frames_done, 2)
+            self.assertEqual(frame, final.native_job.result["frames"][0])
+            self.assertEqual((await self.client.AckJob(shared.AckJobRequest(job_id=handle.id), **options)).released, True)
+        finally:
+            release_writer.set()
+            await backend.close()
+            await asyncio.to_thread(thread.join, 5)
+            await asyncio.to_thread(http.shutdown)
+            http.server_close()
 
     async def test_authentication_covers_unary_and_streaming_methods(self) -> None:
         with self.assertRaises(grpc.aio.AioRpcError) as failure:

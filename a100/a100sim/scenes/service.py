@@ -104,6 +104,7 @@ class SceneQueue(JobQueue):
                 if self.active:
                     active.append(self.active)
                 health.update(
+                    retained_view_publication=True,
                     active_jobs=active,
                     active_job=self.active or next(iter(active), None),
                     queue_depth=self.jobs.qsize() + len(self.captures.pending),

@@ -100,6 +100,7 @@ class UnifiedService(rpc.simulation_pb2_grpc.SimulationServiceServicer):
         async with self.handle_errors(context):
             backend = self.manager.backend
             probe = getattr(backend, "health", None)
+            workers = {}
             if probe:
                 workers = await probe()
                 worker = next((workers[key] for key in ("generic", "resident")
@@ -123,6 +124,7 @@ class UnifiedService(rpc.simulation_pb2_grpc.SimulationServiceServicer):
                     "multiview_final", "multiview_frames", "metric_depth", "instance_ids",
                     "semantic_masks", "visible_bboxes", "registered_mesh_npz", "native_task_api",
                     *(["native_operations"] if os.environ.get("A100SIM_SCENE_URL") else []),
+                    *(["retained_view_publication"] if workers.get("scenes", {}).get("retained_view_publication") else []),
                 ],
                 "uptime_seconds": time.monotonic() - self.manager.started_at,
                 "queue_depth": self.manager.queue.qsize(), "queue_capacity": self.manager.settings.capacity,
@@ -242,9 +244,9 @@ class UnifiedService(rpc.simulation_pb2_grpc.SimulationServiceServicer):
     async def DownloadArtifact(self, request, context):
         async with self.handle_errors(context):
             record = self._record(request.job_id)
-            if record["state"] != "SUCCEEDED":
-                raise ServiceError(grpc.StatusCode.FAILED_PRECONDITION, "Job has not succeeded")
-            item = next((a for a in record["artifacts"] if a["artifact_id"] == request.artifact_id), None)
+            if record["state"] != "SUCCEEDED" and not record.get("published_frame_count"):
+                raise ServiceError(grpc.StatusCode.FAILED_PRECONDITION, "Job has no published artifacts")
+            item = next((a for a in record.get("artifacts", []) if a["artifact_id"] == request.artifact_id), None)
             if item is None or record.get("released"):
                 raise ServiceError(grpc.StatusCode.NOT_FOUND, "Unknown or released artifact")
             offset = request.offset

@@ -11,8 +11,10 @@ from pathlib import Path
 from a100sim.scenes.capture_cameras import capture_camera_views, validate_capture_state
 from a100sim.service_queue import integer, persist
 
+FRAME_EVENT = b"A100SIM_CAPTURE_VIEW_READY "
 
-def run_capture(stage, metadata, values, directory):
+
+def run_capture(stage, metadata, values, directory, publish=False):
     if set(values) - {"cameras", "camera_views", "size", "spp", "annotations"}:
         raise ValueError("Unsupported capture fields")
     size = integer(values.get("size", 768), "size", 64, 2048)
@@ -23,6 +25,22 @@ def run_capture(stage, metadata, values, directory):
 
     validate_retained_poses(stage, metadata["observation"]["bodies"])
     with capture_camera_views(stage, values) as (cameras, view_ids):
+        def complete_frame(index, frame):
+            item = {**frame, "image": str(directory / frame["image"])}
+            if view_ids is not None:
+                item["view_id"] = view_ids[index]
+            if "annotations" in frame:
+                item["annotations"] = dict(frame["annotations"])
+                for key in ("arrays", "labels"):
+                    item["annotations"][key] = str(directory / item["annotations"][key])
+            return item
+
+        def on_view(index, frame):
+            # The renderer closes RGB, arrays, labels and previews before calling this hook.
+            event = {"session_id": metadata["session_id"], "physics_tick": metadata["physics_tick"],
+                     "frame": complete_frame(index, frame)}
+            print("\n" + FRAME_EVENT.decode() + json.dumps(event, allow_nan=False), flush=True)
+
         rendered = render_stage(
             stage,
             cameras[0],
@@ -33,15 +51,9 @@ def run_capture(stage, metadata, values, directory):
             annotations=values.get("annotations", True),
             cameras=cameras,
             individual_views=True,
+            on_view=on_view if publish and view_ids is not None and values.get("annotations", True) else None,
         )
-    frames = rendered["frames"]
-    for index, frame in enumerate(frames):
-        if view_ids is not None:
-            frame["view_id"] = view_ids[index]
-        frame["image"] = str(directory / frame["image"])
-        for key in ("arrays", "labels"):
-            if key in frame.get("annotations", {}):
-                frame["annotations"][key] = str(directory / frame["annotations"][key])
+    frames = [complete_frame(index, frame) for index, frame in enumerate(rendered["frames"])]
     return {
         "frames": frames,
         **{
@@ -79,11 +91,20 @@ def worker_env(threads):
     return env
 
 
-def render_snapshot(snapshot, directory, threads):
+def render_snapshot(snapshot, directory, threads, on_view=None):
     """Use exec, never fork a copy of a running Kit/CUDA context."""
-    with (directory / "capture-worker.log").open("w") as log:
+    with (directory / "capture-worker.log").open("wb") as log:
         command = [sys.executable, "-m", "a100sim.scenes.capture_worker", str(snapshot), str(directory), str(threads)]
-        proc = subprocess.run(command, env=worker_env(threads), stdout=log, stderr=subprocess.STDOUT, check=False)
+        if on_view is None:
+            proc = subprocess.run(command, env=worker_env(threads), stdout=log, stderr=subprocess.STDOUT, check=False)
+        else:
+            with subprocess.Popen(command, env=worker_env(threads), stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
+                for line in proc.stdout:
+                    if line.startswith(FRAME_EVENT):
+                        on_view(json.loads(line[len(FRAME_EVENT):]))
+                    else:
+                        log.write(line)
+                        log.flush()
     receipt = directory / "capture-result.json"
     if not receipt.exists():
         raise RuntimeError(f"Capture worker exited {proc.returncode}; see {directory / 'capture-worker.log'}")
@@ -108,7 +129,7 @@ def main():
         stage = Usd.Stage.Open(str(snapshot))
         if not stage:
             raise ValueError("The retained stage could not be opened")
-        result = {"session_id": metadata["session_id"], **run_capture(stage, metadata, values, directory)}
+        result = {"session_id": metadata["session_id"], **run_capture(stage, metadata, values, directory, publish=True)}
     except Exception as exc:
         traceback.print_exc()
         persist(directory / "capture-result.json", {"error": str(exc)})

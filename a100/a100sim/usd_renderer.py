@@ -159,7 +159,7 @@ def add_stage_geometry(scene, stage, mode, cache):
 
 
 def render_stage(stage, camera_path, mode, output, size=512, spp=64, seed=42, gaussian_gain=1.0,
-                 annotations=False, cameras=None, individual_views=False):
+                 annotations=False, cameras=None, individual_views=False, on_view=None):
     if mi.variant() not in {"cuda_ad_rgb", "llvm_ad_rgb", "scalar_rgb"}:
         raise RuntimeError("Render variant must be cuda_ad_rgb, llvm_ad_rgb, or scalar_rgb")
     expected_backend = {
@@ -287,6 +287,8 @@ def render_stage(stage, camera_path, mode, output, size=512, spp=64, seed=42, ga
             frame = write_view(path, matrix, angle, sensor, output / f"view_{index}.png",
                                setup_seconds if index == 0 else 0.0)
             frames.append(frame)
+            if on_view is not None:
+                on_view(index, frame)
         return {"frames": frames, "geometry_builds": 1, "render_launches": 1, "camera_parallelism": 1}
     if camera_specs is None:
         return write_view(camera_path, camera_world, fov, scene.sensors()[0], output, setup_seconds)
@@ -320,6 +322,8 @@ def render_stage(stage, camera_path, mode, output, size=512, spp=64, seed=42, ga
                            "mode": mode, "native_rtx": False, "cpu_fallback": cpu_fallback,
                            "render_backend": render_backend,
                            **({"annotations": annotation_result} if annotation_result else {})})
+            if on_view is not None:
+                on_view(index, frames[-1])
         return {"frames": frames, "setup_seconds": setup_seconds, "render_seconds": render_seconds,
                 "annotation_seconds": annotation_seconds, "camera_parallelism": len(cameras),
                 "geometry_builds": 1, "render_launches": 1, "usd_sources": sources,
