@@ -4,6 +4,10 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/config.sh"
 cd "$A100SIM_CODE_ROOT"
 [[ "${OMNI_KIT_ACCEPT_EULA:-}" = YES ]] || { echo "Set OMNI_KIT_ACCEPT_EULA=YES after accepting the NVIDIA terms" >&2; exit 2; }
 [[ -x "$A100SIM_PYTHON" ]] || { echo "Set A100SIM_PYTHON to a portable Python 3.12 executable" >&2; exit 2; }
+if [[ -n "${A100SIM_CAPTURE_GPUS:-}" ]]; then
+    A100SIM_CAPTURE_DEVICE_UUIDS="$(PYTHONPATH="$A100SIM_CODE_ROOT" "$A100SIM_PYTHON" -m a100sim.host --capture-devices)"
+    export A100SIM_CAPTURE_DEVICE_UUIDS
+fi
 source "$A100SIM_CODE_ROOT/resolve-gpu.sh"
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 export PYTHONPATH="$A100SIM_CODE_ROOT:$A100SIM_ROOT/packages:$A100SIM_ROOT/render-packages:$A100SIM_ROOT/http-packages${A100SIM_EXTRA_PYTHONPATH:+:$A100SIM_EXTRA_PYTHONPATH}"

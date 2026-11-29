@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import time
+from functools import partial
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -67,7 +68,17 @@ class CapturePool:
         )
         self.allocations = {}
         self.executor = ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix="capture-supervisor")
-        self.resident = ResidentCapture() if os.getenv("A100SIM_RENDER_VARIANT") == "cuda_ad_rgb" else None
+        self.resident = None
+        self.multi_gpu = False
+        if os.getenv("A100SIM_RENDER_VARIANT") == "cuda_ad_rgb":
+            devices = os.environ.get("A100SIM_CAPTURE_DEVICE_UUIDS")
+            if devices:
+                from a100sim.scenes.multi_gpu import MultiGpuCapture
+
+                self.resident = MultiGpuCapture(devices.split(","))
+                self.multi_gpu = True
+            else:
+                self.resident = ResidentCapture()
         self.pending = set()
         self.running = set()
 
@@ -97,6 +108,10 @@ class CapturePool:
                 raise ValueError("A retained session_id is required")
             home = state.sessions.root / identity
             frozen = "camera_views" in payload
+            strategy = payload.get("gpu_strategy")
+            if strategy is not None and (strategy not in ("view_parallel", "sample_parallel")
+                                         or not self.multi_gpu or not frozen):
+                raise ValueError("gpu_strategy requires a four-GPU worker and retained camera_views")
             if not frozen:
                 temporary_snapshot = home / f".capture-{job_id}.usdc"
             snapshot = temporary_snapshot or home / "stage.usdc"
@@ -115,11 +130,11 @@ class CapturePool:
             cameras = payload.get("camera_views", payload.get("cameras"))
             camera_count = len(cameras) if isinstance(cameras, list) else 0
             progressive = "camera_views" in payload and payload.get("annotations", True)
-            self.executor.submit(self.run, job_id, snapshot, temporary_snapshot, camera_count, progressive)
+            self.executor.submit(self.run, job_id, snapshot, temporary_snapshot, camera_count, progressive, strategy)
         except Exception as exc:
             self.finish(job_id, temporary_snapshot, None, exc)
 
-    def run(self, job_id, snapshot, temporary_snapshot, camera_count, progressive=False):
+    def run(self, job_id, snapshot, temporary_snapshot, camera_count, progressive=False, strategy=None):
         state = self.state
         result, error = None, None
         try:
@@ -138,6 +153,8 @@ class CapturePool:
             if self.resident is not None:
                 if temporary_snapshot is None:
                     render = self.resident.render
+                    if strategy is not None:
+                        render = partial(render, strategy=strategy)
                 else:
                     # Leave VRAM available for the separate mutable snapshot worker.
                     self.resident.close()

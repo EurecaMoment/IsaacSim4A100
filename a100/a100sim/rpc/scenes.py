@@ -55,6 +55,8 @@ class SceneBackend(SimulatorBackend):
     def __init__(self, settings: Settings) -> None:
         super().__init__(settings)
         settings.backend_urls["scenes"] = require_worker_url(os.environ["A100SIM_SCENE_URL"])
+        if os.getenv("A100SIM_RETAINED_SCENE_URL"):
+            settings.backend_urls["retained_scenes"] = require_worker_url(os.environ["A100SIM_RETAINED_SCENE_URL"])
         self.assets = AssetStore(settings.asset_root, settings.max_upload_bytes)
         for name, scope in OPERATIONS.items():
 
@@ -186,17 +188,21 @@ class SceneBackend(SimulatorBackend):
             if not isinstance(source, dict) or set(source) != {"asset_id", "relative_path"}:
                 raise ValueError("source requires asset_id and relative_path")
             payload["source_path"] = str(self.assets.resolve(**source))
-        accepted = await self._request("scenes", "/scene", {**payload, "operation": operation})
+        worker = ("retained_scenes" if operation == "scene.capture" and "camera_views" in payload
+                  and "retained_scenes" in self.settings.backend_urls else "scenes")
+        accepted = await self._request(worker, "/scene", {**payload, "operation": operation})
         job_id = accepted["id"]
         # Once accepted, retain the upstream identity and never submit it again.
         receipt = {"id": job_id, "operation": operation}
+        if worker != "scenes":
+            receipt["worker"] = worker
         persist(directory / "scene-worker.json", receipt)
         try:
             async with asyncio.timeout(OBSERVATION_TIMEOUT_SECONDS):
                 publish = (
                     simulation_progress.get() if operation == "scene.capture" and "camera_views" in payload else None
                 )
-                return await self._observe_scene(job_id, publish)
+                return await self._observe_scene(job_id, publish, worker)
         except TimeoutError as error:
             persist(directory / "scene-worker.json", {**receipt, "observation": "deadline_exceeded", "retained": True})
             raise ServiceError(
@@ -210,7 +216,7 @@ class SceneBackend(SimulatorBackend):
             persist(directory / "scene-worker.json", {**receipt, "observation": "cancelled", "retained": True})
             raise
 
-    async def _observe_scene(self, job_id: str, publish=None) -> dict[str, Any]:
+    async def _observe_scene(self, job_id: str, publish=None, worker="scenes") -> dict[str, Any]:
         """Retry transient status reads only, within the caller's observation budget."""
         deadline = time.monotonic() + OBSERVATION_TIMEOUT_SECONDS
         retry_delay = 0.25
@@ -221,7 +227,7 @@ class SceneBackend(SimulatorBackend):
                 break
             try:
                 value = await self._request(
-                    "scenes",
+                    worker,
                     f"/jobs/{job_id}?wait_ms=1000" + (f"&after_views={published_count}" if publish else ""),
                     timeout=min(POLL_TIMEOUT_SECONDS, remaining),
                 )

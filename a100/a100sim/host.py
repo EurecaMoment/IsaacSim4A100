@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import os
 import subprocess
+import sys
 from dataclasses import dataclass
 
 
@@ -64,4 +65,12 @@ def configured_gpu() -> GPU:
 
 
 if __name__ == "__main__":
-    print(configured_gpu().uuid)
+    if sys.argv[1:] == ["--capture-devices"]:
+        selected = os.environ["A100SIM_CAPTURE_GPUS"].split(",")
+        gpus = list_gpus()
+        uuids = [select_gpu(gpus, value.strip(), os.environ.get("CUDA_VISIBLE_DEVICES")).uuid for value in selected]
+        if len(uuids) != 4 or len(set(uuids)) != 4:
+            raise ValueError("A100SIM_CAPTURE_GPUS must select four distinct allocated GPUs")
+        print(",".join(uuids))
+    else:
+        print(configured_gpu().uuid)

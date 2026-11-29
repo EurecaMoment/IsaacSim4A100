@@ -240,9 +240,14 @@ class JobManager:
         if not fresh:
             return
         expected = args["camera_views"]
-        for index, frame in enumerate(fresh, done):
-            if frame.get("view_id") != expected[index]["id"] or not frame.get("camera_world") or not frame.get("fov_degrees"):
+        indices = {view["id"]: i for i, view in enumerate(expected)}
+        seen = {frame["view_id"] for frame in old.get("frames", [])}
+        for frame in fresh:
+            view_id = frame.get("view_id")
+            index = indices.get(view_id)
+            if index is None or view_id in seen or not frame.get("camera_world") or not frame.get("fov_degrees"):
                 raise ValueError("Invalid capture view or calibration")
+            seen.add(view_id)
             for path, filename in ((frame["image"], f"view_{index}.png"),
                                    (frame["annotations"]["arrays"], f"view_{index}-annotations.npz"),
                                    (frame["annotations"]["labels"], f"view_{index}-labels.json")):
@@ -309,8 +314,11 @@ class JobManager:
                     )
                     if record.get("published_frame_count"):
                         ready = record["result"]
-                        if (ready["session_id"] != cleaned["session_id"] or ready["physics_tick"] != cleaned["physics_tick"]
-                                or ready["frames"] != cleaned["frames"][:len(ready["frames"])]):
+                        expected_ids = [view["id"] for view in task.arguments["camera_views"]]
+                        final_frames = {frame["view_id"]: frame for frame in cleaned["frames"]}
+                        if (expected_ids != [frame["view_id"] for frame in cleaned["frames"]]
+                                or ready["session_id"] != cleaned["session_id"] or ready["physics_tick"] != cleaned["physics_tick"]
+                                or any(frame != final_frames.get(frame["view_id"]) for frame in ready["frames"])):
                             raise ValueError("Final capture disagrees with published camera receipts")
                 else:
                     cleaned, artifacts = await asyncio.to_thread(self.artifacts.collect, result)

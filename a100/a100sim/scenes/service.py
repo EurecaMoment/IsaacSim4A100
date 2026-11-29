@@ -8,6 +8,7 @@ import logging
 import multiprocessing
 import queue
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from a100sim.network import require_loopback
@@ -83,6 +84,7 @@ class SceneQueue(JobQueue):
     sessions: KitSessions
 
     captures = None
+    retained_only = False
 
     def submit(self, value):
         with self.lock:
@@ -123,6 +125,8 @@ class SceneQueue(JobQueue):
 
     def prepare(self, value: dict[str, Any]) -> dict[str, Any]:
         """Reject unregistered actions before accepting a worker job."""
+        if self.retained_only and (value.get("operation") != "scene.capture" or "camera_views" not in value):
+            raise ValueError("This worker serves only new camera views of closed sessions")
         if value.get("operation") not in OPERATIONS:
             raise ValueError("Unknown scene operation")
         return value
@@ -142,22 +146,27 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--host", type=require_loopback, default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18324)
+    parser.add_argument("--retained-sessions", type=Path, help="Read closed sessions from the primary scene worker")
     args = parser.parse_args()
+    if args.retained_sessions and not args.retained_sessions.is_dir():
+        parser.error("--retained-sessions must point to an existing session store")
     state = SceneQueue(args.output / "jobs", 64, "Isaac Sim 6.2 retained CUDA scenes")
     server = start_http(state, args.host, args.port, "/scene")
-    sessions = KitSessions(args.output / "sessions")
+    state.retained_only = args.retained_sessions is not None
+    sessions = None if state.retained_only else KitSessions(args.output / "sessions")
     try:
-        sessions.receive()
-        state.sessions = sessions
+        if sessions:
+            sessions.receive()
+        state.sessions = sessions or SimpleNamespace(root=args.retained_sessions.resolve())
         state.captures = CapturePool(state)
         state.details = {
-            "operations": sorted(OPERATIONS),
+            "operations": ["scene.capture"] if state.retained_only else sorted(OPERATIONS),
             "max_cameras": 32,
             "session_storage": "retained flattened USD and measured CUDA state",
         }
         state.ready = True
         print("SCENE_SERVICE_READY", json.dumps(state.health()), flush=True)
-        while sessions.process.is_alive():
+        while sessions is None or sessions.process.is_alive():
             try:
                 item = state.jobs.get(timeout=1)
             except queue.Empty:
@@ -171,7 +180,8 @@ def main() -> None:
             state.captures.executor.shutdown(wait=True)
             if state.captures.resident:
                 state.captures.resident.close()
-        sessions.close()
+        if sessions:
+            sessions.close()
 
 
 if __name__ == "__main__":
