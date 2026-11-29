@@ -95,6 +95,42 @@ class ScalarAnnotationTests(unittest.TestCase):
         self.assertEqual(surface_ids["instance_lut"].tolist(), [0, 1, 2])
         self.assertEqual(set(surface_ids["classes"].values()), {"unlabeled", "cube", "sphere"})
 
+    def test_visible_normal_uses_interpolated_corners_and_actual_hit_side(self):
+        import mitsuba as mi
+        import numpy as np
+        from pxr import UsdGeom
+
+        from a100sim.annotations import _visible_surface_normal
+        from a100sim.scenes.meshes import mesh_shape
+
+        triangle = UsdGeom.Mesh.Define(self.stage, "/Triangle")
+        triangle.CreateSubdivisionSchemeAttr("none")
+        triangle.CreatePointsAttr([(-1, -1, 0), (1, -1, 0), (0, 1, 0)])
+        triangle.CreateFaceVertexCountsAttr([3])
+        triangle.CreateFaceVertexIndicesAttr([0, 1, 2])
+        triangle.CreateNormalsAttr([(0.6, 0, 0.8), (0, 0.6, 0.8), (0, 0, 1)])
+        triangle.SetNormalsInterpolation("faceVarying")
+        for reflection in (1, -1):
+            for double_sided in (False, True):
+                triangle.CreateDoubleSidedAttr(double_sided)
+                transform = np.diag([reflection, 1, 1, 1])
+                scene = mi.load_dict({"type": "scene", "surface": mesh_shape(triangle.GetPrim(), transform)})
+                # Center barycentric coordinates are (1/4, 1/4, 1/2). The grazing
+                # ray has a positive dot with the shading normal while hitting the front.
+                expected = np.array([0.15 * reflection, 0.15, 0.9])
+                expected /= np.linalg.norm(expected)
+                origins = [(0, 0, 1), (-2 * reflection, 0, 0.02)]
+                if double_sided:
+                    origins.append((0, 0, -1))
+                for origin in origins:
+                    direction = -np.array(origin) / np.linalg.norm(origin)
+                    ray = mi.Ray3f(mi.Point3f(origin), mi.Vector3f(direction))
+                    hit = scene.ray_intersect(ray)
+                    self.assertTrue(hit.is_valid())
+                    with self.subTest(reflection=reflection, double_sided=double_sided, origin=origin):
+                        np.testing.assert_allclose(_visible_surface_normal(hit, ray.d),
+                                                   expected * np.sign(origin[2]), atol=1e-5)
+
 
 if __name__ == "__main__":
     unittest.main()

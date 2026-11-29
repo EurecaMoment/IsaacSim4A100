@@ -88,11 +88,23 @@ def _capture_scalar_surfaces(
             instance_id, semantic_id = shape_ids[intersection.shape.id()]
             arrays["depth_m"][y, x] = (dx * forward[0] + dy * forward[1] + dz * forward[2]) * meters
             arrays["range_m"][y, x] = math.sqrt(dx * dx + dy * dy + dz * dz) * meters
-            arrays["normal_world"][y, x] = intersection.n
+            arrays["normal_world"][y, x] = _visible_surface_normal(intersection, ray.d)
             arrays["instance_id"][y, x] = instance_id
             arrays["semantic_id"][y, x] = semantic_id
             arrays["valid"][y, x] = True
     return arrays
+
+
+def _visible_surface_normal(hit, ray_direction):
+    """Orient the interpolated world normal to the geometric side hit by the camera ray."""
+    import drjit as dr
+
+    shading = hit.sh_frame.n
+    # Mirrored transforms or opposite winding can place the authored normal on
+    # the other side of the triangle. Compare hemispheres before orienting it.
+    back_face = dr.dot(hit.n, ray_direction) > 0
+    opposite_winding = dr.dot(hit.n, shading) < 0
+    return dr.select(back_face != opposite_winding, -shading, shading)
 
 
 def capture_primary_surfaces(
@@ -138,7 +150,7 @@ def capture_primary_surfaces(
         delta = intersections.p - mi.Point3f(camera_world[:3, 3])
         depth = dr.select(valid, dr.dot(delta, mi.Vector3f(-camera_world[:3, 2])) * meters, 0.0)
         distance = dr.select(valid, dr.norm(delta) * meters, 0.0)
-        normal = dr.select(valid, intersections.n, mi.Normal3f(0))
+        normal = dr.select(valid, _visible_surface_normal(intersections, rays.d), mi.Normal3f(0))
         registry_ids = dr.reinterpret_array(mi.UInt32, intersections.shape)
         instances = dr.gather(mi.UInt32, surface_ids["instance_lut"], registry_ids, valid)
         semantics = dr.gather(mi.UInt32, surface_ids["semantic_lut"], registry_ids, valid)
@@ -170,6 +182,7 @@ def capture_primary_surfaces(
         "depth_convention": "camera-forward Z",
         "range_convention": "distance from camera center",
         "normal_frame": "world",
+        "normal_convention": "interpolated surface normal on the visible side of the geometric face",
         "sampling": "one ray per pixel center, no motion blur",
         "miss_value": 0,
         "instances": labels,

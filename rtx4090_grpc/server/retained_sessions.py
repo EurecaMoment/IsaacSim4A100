@@ -101,6 +101,7 @@ def capture_view(samples, directory, size, info, submit, ready):
     labels_path = directory / "labels.json"
     labels = {"backend": "Isaac Sim RTX Replicator", "native_rtx": True, "replicator": True,
               "depth_convention": "camera-forward Z", "range_convention": "distance from camera origin",
+              "normal_frame": "world", "normal_source": "Isaac Sim Replicator normals",
               "classes": classes, "instances": instances}
     persist(labels_path, labels)
     result["annotations"] = {"arrays": str(arrays_path), "labels": str(labels_path)}
