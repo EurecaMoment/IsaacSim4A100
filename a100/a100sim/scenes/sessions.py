@@ -70,7 +70,7 @@ class Sessions:
             retained_path = home / "stage.usdc"
             stage = context.get_stage() if frozen_capture and identity == self._frozen_session else None
             if (stage is None or stage != self._frozen_stage
-                    or stage.GetRootLayer().realPath != str(retained_path.resolve())):
+                    or Path(stage.GetRootLayer().realPath).resolve() != retained_path.resolve()):
                 if not context.open_stage(str(retained_path)):
                     raise ValueError("The retained stage could not be opened")
                 stage = context.get_stage()
