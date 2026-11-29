@@ -12,6 +12,11 @@ from unittest.mock import patch
 @unittest.skipUnless(all(importlib.util.find_spec(n) for n in ("mitsuba", "pxr", "PIL")),
                      "Requires the initialized Isaac/Mitsuba environment")
 class RenderGroupTests(unittest.TestCase):
+    def setUp(self):
+        group_config = patch.dict(os.environ, {"A100SIM_CAPTURE_GROUP_VIEWS": "2"})
+        group_config.start()
+        self.addCleanup(group_config.stop)
+
     def test_formal_and_odd_sample_budgets(self):
         from a100sim.usd_renderer import _render_budget
 
@@ -20,6 +25,11 @@ class RenderGroupTests(unittest.TestCase):
         self.assertEqual(_render_budget("cuda_ad_rgb", 1024, 16, 255), (2, 1))
         self.assertEqual(_render_budget("llvm_ad_rgb", 1024, 16, 256), (16, 1))
         self.assertEqual(_render_budget("scalar_rgb", 64, 3, 7), (3, 7))
+        with patch.dict(os.environ, {"A100SIM_CAPTURE_GROUP_VIEWS": "1"}):
+            self.assertEqual(_render_budget("cuda_ad_rgb", 1024, 16, 256), (1, 4))
+        with patch.dict(os.environ, {"A100SIM_CAPTURE_GROUP_VIEWS": "3"}):
+            with self.assertRaisesRegex(ValueError, "must be 1 or 2"):
+                _render_budget("cuda_ad_rgb", 1024, 16, 256)
 
     @unittest.skipUnless(os.environ.get("A100SIM_RENDER_VARIANT") == "cuda_ad_rgb",
                          "Requires an available CUDA/OptiX device")
