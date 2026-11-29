@@ -124,15 +124,14 @@ class RetainedSessions(Sessions):
             if not source or source.path != "OmniPBR.mdl":
                 continue
             attr = prim.GetAttribute("info:mdl:sourceAsset:subIdentifier")
-            if not attr or attr.Get() != "OmniPBR":
+            if not attr or attr.Get() != "OmniPBR" or attr.GetTypeName() != Sdf.ValueTypeNames.String:
                 continue
-            if attr.GetTypeName() == Sdf.ValueTypeNames.String:
-                # GetSourceAssetSubIdentifier only reads tokens. An authored string of the
-                # same spelling is invisible to MDL discovery; create the correct typed spec
-                # in this job's anonymous render layer without editing the source layer.
-                spec = Sdf.CreatePrimInLayer(layer, prim.GetPath())
-                token = Sdf.AttributeSpec(spec, attr.GetName(), Sdf.ValueTypeNames.Token, Sdf.VariabilityUniform)
-                token.default = "OmniPBR"
+            # GetSourceAssetSubIdentifier only reads tokens. An authored string of the
+            # same spelling is invisible to MDL discovery; create the correct typed spec
+            # in this job's anonymous render layer without editing the source layer.
+            spec = Sdf.CreatePrimInLayer(layer, prim.GetPath())
+            token = Sdf.AttributeSpec(spec, attr.GetName(), Sdf.ValueTypeNames.Token, Sdf.VariabilityUniform)
+            token.default = "OmniPBR"
             if shader.GetSourceAssetSubIdentifier("mdl") != "OmniPBR":
                 raise ValueError(f"Cannot resolve OmniPBR shader subidentifier on {prim.GetPath()}")
             path = Path(source.resolvedPath) if source.resolvedPath else self.mdl_library() / "OmniPBR.mdl"

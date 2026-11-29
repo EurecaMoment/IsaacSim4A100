@@ -45,10 +45,11 @@ def texture_path(shader: UsdShade.Shader, name: str) -> str | None:
 
 
 def bitmap(
-    path: str, *, channel: int | None = None, raw: bool = False, multiply: float | list[float] | None = None
+    path: str, *, channel: int | None = None, raw: bool = False, multiply: float | list[float] | None = None,
+    offset: float = 0.0,
 ) -> dict[str, Any]:
     """Create a texture with explicit channel selection and color transfer."""
-    if channel is None and multiply is None:
+    if channel is None and multiply is None and offset == 0:
         return {"type": "bitmap", "filename": path, "raw": raw, "wrap_mode": "repeat"}
     source = pixels(path)
     samples = _RAW_SAMPLES if raw or channel is not None else _LINEAR_SAMPLES
@@ -59,10 +60,10 @@ def bitmap(
     scale = np.asarray(multiply if multiply is not None else 1.0)
     if scale.ndim == 0 or np.all(scale == scale.flat[0]):
         factor = scale if scale.ndim == 0 else scale[:1]
-        table = (samples * factor).astype(np.float32)
+        table = (samples * factor + offset).astype(np.float32)
         data = table[source]
     else:
-        tables = (samples[:, None] * scale).astype(np.float32)
+        tables = (samples[:, None] * scale + offset).astype(np.float32)
         data = np.empty(source.shape, dtype=np.float32)
         for index in range(source.shape[2]):
             data[:, :, index] = tables[:, index][source[:, :, index]]
@@ -196,10 +197,19 @@ def native_surface(
     }
     orm = texture_path(shader, "ORM_texture" if omni else "AO_R_Rough_G_Metallic_B_")
     if orm and (not omni or input_value(shader, "enable_ORM_texture", False)):
-        surface["roughness"] = bitmap(
-            orm, channel=1, raw=True, multiply=float(input_value(shader, "RoughnessMultiplier", 1))
-        )
-        surface["metallic"] = bitmap(orm, channel=2, raw=True)
+        if omni and (shader.GetInput("reflection_roughness_texture_influence") or shader.GetInput("metallic_texture_influence")):
+            for key, channel, name in (("roughness", 1, "reflection_roughness_texture_influence"),
+                                       ("metallic", 2, "metallic_texture_influence")):
+                weight = float(input_value(shader, name, 0))
+                if weight:
+                    surface[key] = bitmap(orm, channel=channel, raw=True, multiply=weight,
+                                          offset=(1 - weight) * surface[key])
+        else:
+            # The legacy BenchForge exporter baked the metallic factor into ORM.B.
+            surface["roughness"] = bitmap(
+                orm, channel=1, raw=True, multiply=float(input_value(shader, "RoughnessMultiplier", 1))
+            )
+            surface["metallic"] = bitmap(orm, channel=2, raw=True)
     normal = texture_path(shader, "normalmap_texture" if omni else "Normal")
     if normal:
         surface = {"type": "normalmap", "normalmap": bitmap(normal, raw=True), "material": surface}
