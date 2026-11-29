@@ -172,8 +172,12 @@ def _batch_sensor(specs, size):
 def _render_budget(backend, size, view_count, spp):
     # Bound the live CUDA film to two 1-Mpixel views. Keep room for OptiX
     # traversal, materials and the annotations on a shared device.
-    group_size = (min(view_count, 2, max(1, (2 * 1024**2) // size**2))
-                  if backend == "cuda_ad_rgb" else view_count)
+    group_size = view_count
+    if backend == "cuda_ad_rgb":
+        configured = os.environ.get("A100SIM_CAPTURE_GROUP_VIEWS", "2")
+        if configured not in {"1", "2"}:
+            raise ValueError("A100SIM_CAPTURE_GROUP_VIEWS must be 1 or 2")
+        group_size = min(view_count, int(configured), max(1, (2 * 1024**2) // size**2))
     if backend not in {"cuda_ad_rgb", "llvm_ad_rgb"}:
         return group_size, spp
     limit = min(spp, max(1, (4 * 1024**2) // (size**2 * group_size)))
