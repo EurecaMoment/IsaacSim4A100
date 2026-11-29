@@ -387,7 +387,8 @@ def render_stage(stage, camera_path, mode, output, size=512, spp=64, seed=42, ga
         try:
             for start in range(0, len(camera_specs), group_size):
                 specs = camera_specs[start:start + group_size]
-                sensor = mi.load_dict(_batch_sensor(specs, size))
+                config = specs[0][3] if len(specs) == 1 else _batch_sensor(specs, size)
+                sensor = mi.load_dict(config)
                 tick = time.perf_counter()
                 launch_seconds = tick - started
                 image = mi.render(scene, sensor=sensor, integrator=integrator, spp=spp, seed=seed)
