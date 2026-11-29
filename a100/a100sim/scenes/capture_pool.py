@@ -133,14 +133,18 @@ class CapturePool:
                 persist(state.output / job_id / "job.json", record)
             directory = state.output / job_id
             if progressive:
+
                 def publish(event):
                     with state.changed:
                         record = state.status(job_id)
-                        ready = record.setdefault("ready_capture", {"session_id": event["session_id"],
-                                                  "physics_tick": event["physics_tick"], "frames": []})
+                        ready = record.setdefault(
+                            "ready_capture",
+                            {"session_id": event["session_id"], "physics_tick": event["physics_tick"], "frames": []},
+                        )
                         ready["frames"].append(event["frame"])
                         persist(directory / "job.json", record)
                         state.changed.notify_all()
+
                 result = render_snapshot(snapshot, directory, threads, publish)
             else:
                 result = render_snapshot(snapshot, directory, threads)

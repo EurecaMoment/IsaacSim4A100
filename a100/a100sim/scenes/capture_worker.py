@@ -25,6 +25,7 @@ def run_capture(stage, metadata, values, directory, publish=False):
 
     validate_retained_poses(stage, metadata["observation"]["bodies"])
     with capture_camera_views(stage, values) as (cameras, view_ids):
+
         def complete_frame(index, frame):
             item = {**frame, "image": str(directory / frame["image"])}
             if view_ids is not None:
@@ -37,8 +38,11 @@ def run_capture(stage, metadata, values, directory, publish=False):
 
         def on_view(index, frame):
             # The renderer closes RGB, arrays, labels and previews before calling this hook.
-            event = {"session_id": metadata["session_id"], "physics_tick": metadata["physics_tick"],
-                     "frame": complete_frame(index, frame)}
+            event = {
+                "session_id": metadata["session_id"],
+                "physics_tick": metadata["physics_tick"],
+                "frame": complete_frame(index, frame),
+            }
             print("\n" + FRAME_EVENT.decode() + json.dumps(event, allow_nan=False), flush=True)
 
         rendered = render_stage(
@@ -98,10 +102,12 @@ def render_snapshot(snapshot, directory, threads, on_view=None):
         if on_view is None:
             proc = subprocess.run(command, env=worker_env(threads), stdout=log, stderr=subprocess.STDOUT, check=False)
         else:
-            with subprocess.Popen(command, env=worker_env(threads), stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
+            with subprocess.Popen(
+                command, env=worker_env(threads), stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+            ) as proc:
                 for line in proc.stdout:
                     if line.startswith(FRAME_EVENT):
-                        on_view(json.loads(line[len(FRAME_EVENT):]))
+                        on_view(json.loads(line[len(FRAME_EVENT) :]))
                     else:
                         log.write(line)
                         log.flush()

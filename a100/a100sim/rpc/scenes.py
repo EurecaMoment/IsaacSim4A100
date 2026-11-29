@@ -193,7 +193,9 @@ class SceneBackend(SimulatorBackend):
         persist(directory / "scene-worker.json", receipt)
         try:
             async with asyncio.timeout(OBSERVATION_TIMEOUT_SECONDS):
-                publish = simulation_progress.get() if operation == "scene.capture" and "camera_views" in payload else None
+                publish = (
+                    simulation_progress.get() if operation == "scene.capture" and "camera_views" in payload else None
+                )
                 return await self._observe_scene(job_id, publish)
         except TimeoutError as error:
             persist(directory / "scene-worker.json", {**receipt, "observation": "deadline_exceeded", "retained": True})
@@ -219,8 +221,9 @@ class SceneBackend(SimulatorBackend):
                 break
             try:
                 value = await self._request(
-                    "scenes", f"/jobs/{job_id}?wait_ms=1000" + (f"&after_views={published_count}" if publish else ""),
-                    timeout=min(POLL_TIMEOUT_SECONDS, remaining)
+                    "scenes",
+                    f"/jobs/{job_id}?wait_ms=1000" + (f"&after_views={published_count}" if publish else ""),
+                    timeout=min(POLL_TIMEOUT_SECONDS, remaining),
                 )
             except ServiceError as error:
                 if error.code not in TRANSIENT_OBSERVATION_CODES:
