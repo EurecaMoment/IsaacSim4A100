@@ -2,6 +2,8 @@
 
 import asyncio
 from contextlib import contextmanager
+from functools import partial
+import math
 import os
 import time
 import zipfile
@@ -47,16 +49,18 @@ def calibration(stage, camera_path):
     }
 
 
-def write_annotated_frame(image, path, arrays, arrays_path):
+def write_annotated_frame(image, path, arrays, arrays_path, ready, frame):
     encode_png(image, path)
     with zipfile.ZipFile(arrays_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
         for name, array in arrays.items():
             with archive.open(name + ".npy", "w", force_zip64=True) as member:
                 np.lib.format.write_array(member, array, allow_pickle=False)
+    if ready:
+        ready(frame)
 
 
-def capture_view(annotators, directory, size, info, submit):
-    image = np.asarray(annotators["rgb"].get_data())
+def capture_view(samples, directory, size, info, submit, ready):
+    image = np.asarray(samples["rgb"])
     if image.shape[:2] != (size, size) or image.ndim != 3 or image.shape[2] < 3:
         raise RuntimeError("RTX returned an incomplete RGB frame")
     path = directory / "render.png"
@@ -64,14 +68,14 @@ def capture_view(annotators, directory, size, info, submit):
     result = {**info, "image": str(path), "resolution": [size, size],
               "native_rtx": True, "cpu_fallback": False, "replicator": True,
               "render_backend": "omni.hydra.rtx", "renderer": "RayTracedLighting"}
-    if "depth" not in annotators:
+    if "depth" not in samples:
         submit(encode_png, rgb, path)
         return result
-    depth = np.asarray(annotators["depth"].get_data(), dtype=np.float32).reshape(size, size)
-    ranges = np.asarray(annotators["range"].get_data(), dtype=np.float32).reshape(size, size)
-    normals = np.asarray(annotators["normals"].get_data(), dtype=np.float32)[..., :3]
-    semantic = annotators["semantic"].get_data()
-    instance = annotators["instance"].get_data()
+    depth = np.asarray(samples["depth"], dtype=np.float32).reshape(size, size)
+    ranges = np.asarray(samples["range"], dtype=np.float32).reshape(size, size)
+    normals = np.asarray(samples["normals"], dtype=np.float32)[..., :3]
+    semantic = samples["semantic"]
+    instance = samples["instance"]
     if normals.shape != (size, size, 3):
         raise RuntimeError("RTX returned an incomplete normal buffer")
     valid = np.isfinite(depth) & (depth > 0) & np.isfinite(ranges)
@@ -92,13 +96,34 @@ def capture_view(annotators, directory, size, info, submit):
     arrays = dict(depth_m=np.where(valid, depth, 0), range_m=np.where(valid, ranges, 0),
                   valid=valid, normal_world=np.where(valid[..., None], normals, 0),
                   semantic_id=semantic_ids.copy(), instance_id=instance_ids.copy())
-    submit(write_annotated_frame, rgb, path, arrays, arrays_path)
     labels_path = directory / "labels.json"
     labels = {"backend": "Isaac Sim RTX Replicator", "native_rtx": True, "replicator": True,
               "depth_convention": "camera-forward Z", "range_convention": "distance from camera origin",
               "classes": classes, "instances": instances}
     persist(labels_path, labels)
-    return {**result, "annotations": {"arrays": str(arrays_path), "labels": str(labels_path)}}
+    result["annotations"] = {"arrays": str(arrays_path), "labels": str(labels_path)}
+    submit(write_annotated_frame, rgb, path, arrays, arrays_path, ready, result)
+    return result
+
+
+def camera_buffers(products, size, count, tiled):
+    """Read each native AOV once per product and expose views over the returned buffers."""
+    for product in products:
+        buffers = {key: reader.get_data() for key, reader in product["annotators"].items()}
+        if not tiled:
+            yield buffers
+            continue
+        columns = math.ceil(math.sqrt(count))
+        shape = (math.ceil(count / columns) * size, columns * size)
+        for value in buffers.values():
+            data = value["data"] if isinstance(value, dict) else value
+            if np.shape(data)[:2] != shape:
+                raise RuntimeError(f"Native tiled AOV shape {np.shape(data)} does not match {shape}")
+        for i in range(count):
+            row, column = divmod(i, columns)
+            tile = np.s_[row * size:(row + 1) * size, column * size:(column + 1) * size]
+            yield {key: ({**value, "data": value["data"][tile]} if isinstance(value, dict) else value[tile])
+                   for key, value in buffers.items()}
 
 
 class RetainedSessions(Sessions):
@@ -210,12 +235,13 @@ class RetainedSessions(Sessions):
         # Every group observes the same paused stage and camera overlay. Limit simultaneous
         # Hydra render products on the 24 GiB 4090 independently of the requested view count.
         limit = integer(os.environ.get("RTX4090_RETAINED_PRODUCT_LIMIT", "8"), "retained product limit", 1, 32)
+        ready = partial(self.queue.publish_retained_frame, metadata) if "camera_views" in values and annotations else None
         groups = []
         frames = []
         for start in range(0, len(views), limit):
             group = views[start:start + limit]
             self.queue._progress(phase="rendering", frames_done=start, frames_total=len(views))
-            results, timing = self._render_group(group, start, directory, size, subframes, names)
+            results, timing = self._render_group(group, start, directory, size, subframes, names, ready)
             frames.extend(results)
             groups.append(timing)
             self.queue._progress(phase="rendering", frames_done=len(frames), frames_total=len(views))
@@ -223,15 +249,19 @@ class RetainedSessions(Sessions):
                 "native_rtx": True, "replicator": True, "render_groups": groups,
                 "render_launches": len(groups), "camera_parallelism": min(limit, len(views))}
 
-    def _render_group(self, views, start, directory, size, subframes, names):
+    def _render_group(self, views, start, directory, size, subframes, names, ready):
         import omni.replicator.core as rep
 
         products = []
+        tiled = len(views) > 1 and os.environ.get("RTX4090_RETAINED_TILED", "0") == "1"
+        warmup_frames = integer(os.environ.get("RTX4090_RETAINED_WARMUP_FRAMES", "2"), "warmup frames", 0, 120)
         started = time.monotonic()
-        print(f"RTX_RETAINED_GROUP first={start} count={len(views)} subframes={subframes} phase=attach", flush=True)
+        print(f"RTX_RETAINED_GROUP first={start} count={len(views)} tiled={tiled} subframes={subframes} phase=attach", flush=True)
         try:
-            for view in views:
-                product = rep.create.render_product(view["camera"], (size, size))
+            cameras = [view["camera"] for view in views]
+            for camera in ([cameras] if tiled else cameras):
+                product = (rep.create.render_product_tiled(camera, (size, size), force_new=True) if tiled else
+                           rep.create.render_product(camera, (size, size)))
                 annotators = {}
                 products.append({"product": product, "annotators": annotators})
                 for key, name in names.items():
@@ -241,31 +271,56 @@ class RetainedSessions(Sessions):
                     annotator.attach([product])
             attached = time.monotonic()
             print(f"RTX_RETAINED_GROUP first={start} phase=warmup", flush=True)
-            for _ in range(24):
+            for _ in range(warmup_frames):
                 self.queue.app.update()
             warmed = time.monotonic()
             print(f"RTX_RETAINED_GROUP first={start} phase=render", flush=True)
+            # These native per-product OmniGraph nodes distinguish how often the annotators ran
+            # from how often Python fetched their final CPU buffers. Inspect one representative product.
+            nodes = {key: annotator.get_node() for key, annotator in products[0]["annotators"].items()}
+            graph_counts = {key: node.get_compute_count() for key, node in nodes.items()}
+            boundaries = sorted({math.ceil(subframes * i / 4) for i in range(1, 5)})
+            segments = []
+            last_tick = 0
+            mark = warmed
             step = asyncio.ensure_future(rep.orchestrator.step_async(
                 rt_subframes=subframes, delta_time=0.0, pause_timeline=True))
             deadline = time.monotonic() + float(os.environ.get("RTX4090_FRAME_TIMEOUT_SECONDS", "600"))
             while not step.done():
                 self.queue.app.update()
+                engine = getattr(rep.orchestrator, "_orchestrator", None)
+                tick = getattr(engine, "_subframe", None)
+                if type(tick) is int and boundaries:
+                    # On the actual final sample the orchestrator resets the subframe counter
+                    # to zero and schedules the completed frame. Flush time is reported separately.
+                    observed = subframes if tick == 0 and last_tick == subframes - 1 else tick
+                    if observed >= boundaries[0]:
+                        now = time.monotonic()
+                        segments.append({"through_subframe": observed, "seconds": now - mark})
+                        print(f"RTX_RETAINED_SUBFRAMES first={start} through={observed} seconds={now - mark:.3f}", flush=True)
+                        mark = now
+                        while boundaries and observed >= boundaries[0]:
+                            boundaries.pop(0)
+                    last_tick = tick
                 if not step.done() and time.monotonic() > deadline:
                     step.cancel()
                     raise TimeoutError("Retained RTX frame timed out")
             step.result()
             rendered = time.monotonic()
+            computes = {key: end - graph_counts[key] for key, node in nodes.items()
+                        if type(end := node.get_compute_count()) is int and type(graph_counts[key]) is int}
             frames = []
             with frame_writer(len(views)) as submit:
-                for index, (view, product) in enumerate(zip(views, products), start):
+                for index, (view, samples) in enumerate(zip(views, camera_buffers(products, size, len(views), tiled)), start):
                     target = directory / f"view_{index:02d}"
                     target.mkdir()
-                    frames.append(capture_view(product["annotators"], target, size,
-                                               {**view, "rt_subframes": subframes}, submit))
+                    frames.append(capture_view(samples, target, size, {**view, "rt_subframes": subframes}, submit, ready))
             written = time.monotonic()
         finally:
             self.queue._shutdown_frame_render({"products": products})
-        timing = {"first_view": start, "views": len(views), "attach_seconds": attached - started,
+        timing = {"first_view": start, "views": len(views), "render_products": len(products), "tiled": tiled,
+                  "observed_subframes": segments, "after_last_sample_seconds": rendered - mark,
+                  "annotator_compute_counts": computes, "warmup_frames": warmup_frames, "attach_seconds": attached - started,
                   "warmup_seconds": warmed - attached, "render_seconds": rendered - warmed,
                   "write_seconds": written - rendered, "teardown_seconds": time.monotonic() - written}
         print(f"RTX_RETAINED_GROUP {timing}", flush=True)

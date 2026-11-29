@@ -17,6 +17,23 @@ sys.path.insert(0, str(root.parent / "a100"))
 
 
 class RetainedCameraBatchTests(unittest.TestCase):
+    def test_native_tiles_are_row_major_and_retain_global_semantic_labels(self):
+        try:
+            from pxr import Usd
+        except ImportError:
+            self.skipTest("OpenUSD required")
+        from server.retained_sessions import camera_buffers
+
+        values = np.arange(24, dtype=np.uint32).reshape(4, 6)
+        readers = {"rgb": MagicMock(), "instance": MagicMock()}
+        readers["rgb"].get_data.return_value = np.repeat(values[..., None], 3, axis=2)
+        readers["instance"].get_data.return_value = {"data": values, "info": {"idToLabels": {"3": "/Sofa"}}}
+        buffers = list(camera_buffers([{"annotators": readers}], 2, 5, True))
+        self.assertEqual([buf["instance"]["data"][0, 0] for buf in buffers], [0, 2, 4, 12, 14])
+        self.assertEqual(buffers[4]["instance"]["info"]["idToLabels"], {"3": "/Sofa"})
+        for reader in readers.values():
+            reader.get_data.assert_called_once()
+
     def test_sixteen_fresh_views_use_bounded_groups_on_one_frozen_stage(self):
         try:
             from pxr import Sdf, Usd, UsdGeom
@@ -87,6 +104,13 @@ class RetainedCameraBatchTests(unittest.TestCase):
             self.assertEqual(len(set(rendered)), 16)
             self.assertEqual(result["render_launches"], 2)
             self.assertEqual(result["camera_parallelism"], 8)
+            self.assertEqual(queue.publish_retained_frame.call_count, 16)
+            for call in queue.publish_retained_frame.call_args_list:
+                meta, frame = call.args
+                self.assertEqual(meta["physics_tick"], 180)
+                self.assertTrue(Path(frame["annotations"]["arrays"]).is_file())
+                self.assertTrue(Path(frame["annotations"]["labels"]).is_file())
+                self.assertTrue(Path(frame["image"]).is_file())
             self.assertEqual([g["first_view"] for g in result["render_groups"]], [0, 8])
             self.assertEqual(result["physics_tick"], 180)
             self.assertEqual(queue._shutdown_frame_render.call_count, 2)
