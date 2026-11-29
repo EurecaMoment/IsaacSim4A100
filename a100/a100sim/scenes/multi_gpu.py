@@ -65,13 +65,15 @@ def _view_groups(workers, executor, tasks, ready):
         future = finished.get()
         index = pending.pop(future)
         frame = future.result()
+        exposures = frame.pop("_exposures", None)
+        shards = [_shard_info({**frame, **part}) for part in exposures] if exposures else [_shard_info(frame)]
         if index + len(workers) < len(tasks):
             submit(index + len(workers))
         ready(
             {
                 **frame,
-                "gpu_shards": [_shard_info(frame)],
-                "fusion": "single_exposure",
+                "gpu_shards": shards,
+                "fusion": "sample_weighted_linear_rgb" if exposures else "single_exposure",
                 "annotation_gpu": frame["gpu"] if tasks[index]["annotations"] else None,
             }
         )

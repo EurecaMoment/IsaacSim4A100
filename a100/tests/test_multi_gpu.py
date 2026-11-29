@@ -55,6 +55,11 @@ class TestMultiGpuCapture(unittest.TestCase):
                 row["annotations"] = {"labels": prefix + "-labels.json", "arrays": prefix + "-annotations.npz"}
             if task["strategy"] == "view_parallel":
                 row["image"] = prefix + ".png"
+                if task["spp"] >= 4:
+                    row["_exposures"] = [
+                        {"spp": 64, "sample_begin": rank * 64, "seed": rank + 42, "render_seconds": 0.001,
+                         "geometry_builds": int(rank == 0) * row["geometry_builds"],
+                         "geometry_cache_hit": rank != 0 or row["geometry_cache_hit"]} for rank in range(4)]
                 if task["index"] == 0:
                     self.assertTrue(self.second_view_finished.wait(timeout=2))
             else:
@@ -102,6 +107,10 @@ class TestMultiGpuCapture(unittest.TestCase):
         self.assertEqual(sharded["frames"], [event["frame"] for event in progress])
         for i, frame in enumerate(sharded["frames"]):
             full_view = result["frames"][i]
+            self.assertEqual(full_view["fusion"], frame["fusion"])
+            self.assertEqual([s["gpu"] for s in full_view["gpu_shards"]], [frame["annotation_gpu"]] * 4)
+            for key in ("sample_start", "sample_count", "seed"):
+                self.assertEqual([s[key] for s in full_view["gpu_shards"]], [s[key] for s in frame["gpu_shards"]])
             self.assertEqual(frame["annotation_gpu"], full_view["annotation_gpu"])
             self.assertEqual([s["gpu"] for s in frame["gpu_shards"]], [str(4 + (i + s) % 4) for s in range(4)])
             for field in ("gpu", "resident_worker_pid", "resident_scene_id", "geometry_cache_id"):
@@ -112,6 +121,15 @@ class TestMultiGpuCapture(unittest.TestCase):
             self.assertEqual([s["sample_count"] for s in frame["gpu_shards"]], [64] * 4)
         self.assertTrue(all(path.parent.parent == self.local_state for path in self.films))
         self.assertTrue(all(not path.exists() for path in self.films))
+
+    def test_view_with_fewer_than_four_samples_keeps_one_exposure(self):
+        directory = self.job("small", "view_parallel", 1)
+        p = directory / "request.json"
+        p.write_text(json.dumps({**json.loads(p.read_bytes()), "spp": 3}))
+        self.second_view_finished.set()
+        frame, = self.capture.render(self.stage, directory, 2)["frames"]
+        self.assertEqual(frame["fusion"], "single_exposure")
+        self.assertEqual([s["sample_count"] for s in frame["gpu_shards"]], [3])
 
     def test_linear_films_use_system_temp_when_local_state_is_unset(self):
         del os.environ["A100SIM_LOCAL_STATE"]

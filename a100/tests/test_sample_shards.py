@@ -2,6 +2,7 @@ import tempfile
 import unittest
 import importlib.util
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 from PIL import Image
@@ -67,3 +68,34 @@ class SampleShardTests(unittest.TestCase):
         self.assertEqual(len({r["seed"] for r in rows}), 4)
         with self.assertRaises(ValueError):
             sample_partition(2, 1, 3, 42)
+
+    @unittest.skipUnless(importlib.util.find_spec("mitsuba") and importlib.util.find_spec("pxr"),
+                         "Requires the native Bitmap encoder and USD renderer")
+    def test_one_gpu_and_four_gpu_use_identical_streams_and_weighted_native_encoding(self):
+        from a100sim import usd_renderer
+
+        for spp in (7, 256):
+            with self.subTest(spp=spp):
+                receipts = []
+                def expose(stage, camera, *, size, total_spp, shard_index, shard_count, output,
+                           seed, resident_cache, return_film, annotation_prefix):
+                    plan = sample_partition(total_spp, shard_index, shard_count, seed)
+                    self.assertEqual(return_film, True)
+                    self.assertIsNotNone(resident_cache)
+                    self.assertEqual(annotation_prefix is not None, shard_index == 0)
+                    film = np.random.default_rng(plan["seed"]).random((plan["spp"], 2, 2, 3), dtype=np.float32).mean(0)
+                    row = {**self.rows[int(shard_index != 0)], **plan, "render_seconds": .01,
+                           "geometry_builds": int(shard_index == 0), "geometry_cache_hit": shard_index != 0}
+                    path = self.directory / f"ref-{shard_index}.npy"
+                    write_linear_film(path, film)
+                    receipts.append({**row, "linear_path": str(path)})
+                    return {**row, "linear_film": film}
+                with patch.object(usd_renderer, "render_sample_shard", side_effect=expose):
+                    local = usd_renderer.render_matched_view(None, "camera", size=2, spp=spp, output=self.output,
+                                                             annotations=True, resident_cache={})
+                distributed_path = self.directory / "distributed.png"
+                distributed = merge_sample_shards(reversed(receipts), distributed_path, total_spp=spp)
+                self.assertEqual(local["sample_shards"], distributed["sample_shards"])
+                self.assertEqual(sum(p["spp"] for p in local["_exposures"]), spp)
+                self.assertEqual(len({p["seed"] for p in local["_exposures"]}), 4)
+                self.assertEqual(self.output.read_bytes(), distributed_path.read_bytes())

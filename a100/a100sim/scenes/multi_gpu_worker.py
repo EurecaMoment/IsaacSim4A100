@@ -58,24 +58,35 @@ class GpuProcess:
 
 def expose(stage, cache, task, metadata):
     from a100sim.scenes.capture_cameras import capture_camera_views
-    from a100sim.usd_renderer import render_stage
+    from a100sim.usd_renderer import render_matched_view, render_stage
 
     directory = Path(task["directory"])
     prefix = directory / f"view_{task['index']}"
     with capture_camera_views(stage, {"camera_views": [task["view"]]}) as (paths, _):
         if task["strategy"] == "view_parallel":
             dest = prefix.with_suffix(".png")
-            result = render_stage(
-                stage,
-                paths[0],
-                "mesh",
-                dest,
-                size=task["size"],
-                spp=task["spp"],
-                annotations=task["annotations"],
-                resident_cache=cache,
-                seed=42,
-            )
+            if task["spp"] >= 4:
+                result = render_matched_view(
+                    stage,
+                    paths[0],
+                    output=dest,
+                    size=task["size"],
+                    spp=task["spp"],
+                    annotations=task["annotations"],
+                    resident_cache=cache,
+                )
+            else:
+                result = render_stage(
+                    stage,
+                    paths[0],
+                    "mesh",
+                    dest,
+                    size=task["size"],
+                    spp=task["spp"],
+                    annotations=task["annotations"],
+                    resident_cache=cache,
+                    seed=42,
+                )
             result["image"] = str(dest)
         else:
             from a100sim.usd_renderer import render_sample_shard

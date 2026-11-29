@@ -1,6 +1,7 @@
 """Partition independent sampler streams and combine completed scene-linear RGB films."""
 
 from contextlib import contextmanager
+from itertools import chain
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 import time
@@ -50,40 +51,55 @@ def write_linear_film(path, image):
 
 def merge_sample_shards(receipts, output_png, *, total_spp):
     """Combine sample means in float64, then apply the sRGB transfer once to the final RGB."""
+    rows = sorted(receipts, key=lambda row: row["shard_index"])
+    return merge_ordered_films(rows, output_png, total_spp=total_spp, shard_count=len(rows))
+
+
+def merge_ordered_films(receipts, output_png, *, total_spp, shard_count, in_memory=False):
+    """Consume ordered disk or memory films, releasing each before the next exposure."""
     from PIL import Image
 
-    started = time.perf_counter()
-    rows = sorted(receipts, key=lambda row: row["shard_index"])
-    if not rows:
+    rows = iter(receipts)
+    owner = next(rows, None)
+    if owner is None:
         raise ValueError("At least one completed sample shard is required")
-    owner = rows[0]
     width, height = owner["resolution"]
     if not (type(width) is int and type(height) is int and 1 <= width <= 2048 and 1 <= height <= 2048):
         raise ValueError("Invalid linear-film resolution")
     common = ("resolution", "camera_world", "fov_degrees", "render_backend", "stage_identifier")
     paths = set()
-    equal_weights = total_spp % len(rows) == 0
+    equal_weights = total_spp % shard_count == 0
     accumulator = np.zeros((height, width, 3), dtype=np.float64)
     streams = []
-    for i, row in enumerate(rows):
-        expected = sample_partition(total_spp, i, len(rows), owner["base_seed"])
+    merge_seconds = 0.0
+    for i, row in enumerate(chain((owner,), rows)):
+        started = time.perf_counter()
+        expected = sample_partition(total_spp, i, shard_count, owner["base_seed"])
         if any(row.get(k) != v for k, v in expected.items()):
             raise ValueError("Incomplete, duplicated or inconsistent sample partition")
         if any(row[k] != owner[k] for k in common) or (i and "annotations" in row):
             raise ValueError("Shards must share a camera, backend and frozen stage; shard zero owns annotations")
-        path = Path(row["linear_path"]).resolve()
-        if path in paths:
-            raise ValueError("Each sample shard requires its own linear film")
-        paths.add(path)
-        film = np.load(path, mmap_mode="r", allow_pickle=False)
+        if in_memory:
+            film = row.pop("linear_film")
+        else:
+            path = Path(row["linear_path"]).resolve()
+            if path in paths:
+                raise ValueError("Each sample shard requires its own linear film")
+            paths.add(path)
+            film = np.load(path, mmap_mode="r", allow_pickle=False)
         if film.dtype != np.float32 or film.shape != accumulator.shape or not np.isfinite(film).all():
             raise ValueError("Invalid scene-linear RGB film")
         if equal_weights:
             accumulator += film
         else:
             accumulator += np.multiply(film, row["spp"], dtype=np.float64)
+        del film
         streams.append(expected)
-    accumulator /= len(rows) if equal_weights else total_spp
+        merge_seconds += time.perf_counter() - started
+    if len(streams) != shard_count or sum(stream["spp"] for stream in streams) != total_spp:
+        raise ValueError("Incomplete sample exposure")
+    started = time.perf_counter()
+    accumulator /= shard_count if equal_weights else total_spp
     # Use the same host-only sRGB conversion and dithering as the native PNG path.
     import mitsuba as mi
 
@@ -115,5 +131,5 @@ def merge_sample_shards(receipts, output_png, *, total_spp):
         "image": str(Path(output_png).resolve()),
         "spp": total_spp,
         "sample_shards": streams,
-        "merge_seconds": time.perf_counter() - started,
+        "merge_seconds": merge_seconds + (time.perf_counter() - started),
     }

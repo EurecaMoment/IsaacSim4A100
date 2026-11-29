@@ -210,7 +210,7 @@ def _write_camera_group(views, metrics, started, on_view):
 
 def render_stage(stage, camera_path, mode, output, size=512, spp=64, seed=42, gaussian_gain=1.0,
                  annotations=False, cameras=None, individual_views=False, on_view=None, resident_cache=None,
-                 _linear_partition=None, _annotation_prefix=None):
+                 _linear_partition=None, _annotation_prefix=None, _return_linear_film=False):
     if mi.variant() not in {"cuda_ad_rgb", "llvm_ad_rgb", "scalar_rgb"}:
         raise RuntimeError("Render variant must be cuda_ad_rgb, llvm_ad_rgb, or scalar_rgb")
     expected_backend = {
@@ -319,10 +319,14 @@ def render_stage(stage, camera_path, mode, output, size=512, spp=64, seed=42, ga
             mi.util.write_bitmap(str(output), image, write_async=False)
             product = {"image": output.name}
         else:
-            from .sample_shards import write_linear_film
-            write_linear_film(output, image)
-            product = {**_linear_partition, "linear_path": str(output.resolve()),
+            product = {**_linear_partition,
                        "stage_identifier": stage.GetRootLayer().identifier, "samples_per_pass": pass_spp}
+            if _return_linear_film:
+                product["linear_film"] = np.array(image, dtype=np.float32, copy=True)
+            else:
+                from .sample_shards import write_linear_film
+                write_linear_film(output, image)
+                product["linear_path"] = str(output.resolve())
         write_seconds = time.perf_counter() - t_write
         annotation_started = time.perf_counter()
         annotation_result = None
@@ -445,8 +449,8 @@ def render_cameras(stage, cameras, directory, size=512, spp=32, annotations=True
 
 
 def render_sample_shard(stage, camera_path, *, size, total_spp, shard_index, shard_count, output,
-                        seed=42, resident_cache=None, annotation_prefix=None):
-    """Expose one camera on this worker's GPU and persist its unquantized linear sample mean."""
+                        seed=42, resident_cache=None, annotation_prefix=None, return_film=False):
+    """Expose one logical sampler stream and return or persist its linear sample mean."""
     from .sample_shards import sample_partition
 
     partition = sample_partition(total_spp, shard_index, shard_count, seed)
@@ -457,8 +461,27 @@ def render_sample_shard(stage, camera_path, *, size, total_spp, shard_index, sha
     if annotation_prefix is not None and shard_index != 0:
         raise ValueError("Only sample shard zero can export annotations")
     output = Path(output)
-    if output.suffix != ".npy":
+    if not return_film and output.suffix != ".npy":
         raise ValueError("A sample shard requires a private .npy output file")
     return render_stage(stage, camera_path, "mesh", output, size=size, spp=partition["spp"],
                         seed=partition["seed"], annotations=annotation_prefix is not None,
-                        resident_cache=resident_cache, _linear_partition=partition, _annotation_prefix=annotation_prefix)
+                        resident_cache=resident_cache, _linear_partition=partition, _annotation_prefix=annotation_prefix,
+                        _return_linear_film=return_film)
+
+
+def render_matched_view(stage, camera_path, *, size, spp, output, annotations, resident_cache, seed=42):
+    """Run all four sample streams on one GPU, tracing primary annotations only once."""
+    from .sample_shards import merge_ordered_films
+
+    exposures = []
+    def films():
+        for index in range(4):
+            row = render_sample_shard(
+                stage, camera_path, size=size, total_spp=spp, shard_index=index, shard_count=4,
+                output=output, seed=seed, resident_cache=resident_cache, return_film=True,
+                annotation_prefix=Path(output).with_suffix("") if annotations and index == 0 else None)
+            exposures.append({key: row[key] for key in ("sample_begin", "spp", "seed", "geometry_builds",
+                                                        "geometry_cache_hit", "render_seconds")})
+            yield row
+    frame = merge_ordered_films(films(), output, total_spp=spp, shard_count=4, in_memory=True)
+    return {**frame, "render_seconds": sum(part["render_seconds"] for part in exposures), "_exposures": exposures}
