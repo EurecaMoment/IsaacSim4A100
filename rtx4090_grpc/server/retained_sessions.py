@@ -139,6 +139,21 @@ class RetainedSessions(Sessions):
             if not path.is_file():
                 raise ValueError(f"OmniPBR material module is unavailable: {path}")
             shader.SetSourceAsset(Sdf.AssetPath(str(path)), "mdl")
+            # Older BenchForge materials store a glTF ORM multiplier alongside the texture.
+            # OmniPBR samples G and B via lerp(constant, texture, influence). With a zero
+            # constant this gives exactly the intended multiplier * texture for every pixel.
+            roughness = shader.GetInput("RoughnessMultiplier")
+            orm = shader.GetInput("ORM_texture")
+            enabled = shader.GetInput("enable_ORM_texture")
+            if roughness and orm and orm.Get() and enabled and enabled.Get():
+                for channel, constant, multiplier in (
+                    ("reflection_roughness_texture_influence", "reflection_roughness_constant", roughness.Get()),
+                    ("metallic_texture_influence", "metallic_constant", 1.0),
+                ):
+                    if not shader.GetInput(channel):
+                        shader.CreateInput(channel, Sdf.ValueTypeNames.Float).Set(multiplier)
+                        shader.CreateInput(constant, Sdf.ValueTypeNames.Float).Set(0.0)
+                roughness.GetAttr().Block()
             resolved.append(str(prim.GetPath()))
         return resolved
 

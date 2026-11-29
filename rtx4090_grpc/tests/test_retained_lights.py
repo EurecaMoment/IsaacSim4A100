@@ -25,6 +25,10 @@ class RetainedLightTests(unittest.TestCase):
                                          Sdf.ValueTypeNames.String).Set("OmniPBR")
         color = shader.CreateInput("diffuse_texture", Sdf.ValueTypeNames.Asset)
         color.Set(Sdf.AssetPath("base_color.png"))
+        shader.CreateInput("enable_ORM_texture", Sdf.ValueTypeNames.Bool).Set(True)
+        shader.CreateInput("ORM_texture", Sdf.ValueTypeNames.Asset).Set(Sdf.AssetPath("orm.png"))
+        shader.CreateInput("RoughnessMultiplier", Sdf.ValueTypeNames.Float).Set(0.75)
+        shader.CreateInput("metallic_constant", Sdf.ValueTypeNames.Float).Set(1.0)
         self.assertIsNone(shader.GetSourceAssetSubIdentifier("mdl"))
         with tempfile.TemporaryDirectory() as tmp:
             library = Path(tmp)
@@ -36,8 +40,15 @@ class RetainedLightTests(unittest.TestCase):
                 self.assertEqual(shader.GetSourceAssetSubIdentifier("mdl"), "OmniPBR")
                 self.assertEqual(Path(shader.GetSourceAsset("mdl").resolvedPath).resolve(), module.resolve())
                 self.assertEqual(color.Get().path, "base_color.png")
+                self.assertEqual(shader.GetInput("reflection_roughness_texture_influence").Get(), 0.75)
+                self.assertEqual(shader.GetInput("reflection_roughness_constant").Get(), 0.0)
+                self.assertEqual(shader.GetInput("metallic_texture_influence").Get(), 1.0)
+                self.assertEqual(shader.GetInput("metallic_constant").Get(), 0.0)
+                self.assertIsNone(shader.GetInput("RoughnessMultiplier").Get())
         self.assertIsNone(shader.GetSourceAssetSubIdentifier("mdl"))
         self.assertEqual(shader.GetSourceAsset("mdl").path, "OmniPBR.mdl")
+        self.assertEqual(shader.GetInput("RoughnessMultiplier").Get(), 0.75)
+        self.assertEqual(shader.GetInput("metallic_constant").Get(), 1.0)
 
     def test_only_declared_linear_radiance_lights_convert_and_the_stage_is_restored(self):
         try:
