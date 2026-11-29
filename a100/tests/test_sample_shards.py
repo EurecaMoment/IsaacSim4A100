@@ -73,17 +73,32 @@ class SampleShardTests(unittest.TestCase):
                          "Requires the native rendering environment")
     def test_scene_registration_matches_light_sampling_order(self):
         from a100sim.usd_renderer import _ordered_mesh_scene
+        from a100sim.annotations import prepare_surface_ids
         import mitsuba as mi
+        from pxr import Usd
 
         env = {"type": "constant", "id": "Dome"}
         panel = {"type": "rectangle", "emitter": {"type": "area"}}
-        cube = mi.load_dict({"type": "cube", "id": "AuthoredMesh"})
-        entries = [("WallPanel", panel), ("Sky", env), ("Cabinet", cube), ("CeilingPanel", panel)]
+        cube = mi.load_dict({"type": "cube", "id": "/Cabinet"})
+        unnamed = mi.load_dict({"type": "cube"})
+        other_id = mi.load_dict({"type": "cube", "id": "not_a_usd_alias"})
+        entries = [("_WallPanel", panel), ("_Sky", env), ("_Cabinet", cube), ("_CeilingPanel", panel),
+                   ("_Unnamed", unnamed), ("_WrongID", other_id)]
+        stage = Usd.Stage.CreateInMemory()
+        sources = [{"prim": "/" + key[1:]} for key, _ in entries]
+        for item in sources:
+            stage.DefinePrim(item["prim"], "Xform")
         for children in (entries, reversed(entries)):
-            scene = _ordered_mesh_scene({"type": "scene", **dict(children)})
-            self.assertEqual([shape.id() for shape in scene.shapes()], ["AuthoredMesh", "CeilingPanel", "WallPanel"])
+            unnamed.set_id("")
+            other_id.set_id("not_a_usd_alias")
+            scene = _ordered_mesh_scene({"type": "scene", **dict(children)}, sources)
+            self.assertEqual([shape.id() for shape in scene.shapes()],
+                             ["/Cabinet", "_CeilingPanel", "_Unnamed", "_WallPanel", "_WrongID"])
             self.assertEqual([e.get_shape().id() if e.get_shape() else e.id() for e in scene.emitters()],
-                             ["CeilingPanel", "Dome", "WallPanel"])
+                             ["_CeilingPanel", "Dome", "_WallPanel"])
+            lookup = prepare_surface_ids(scene, stage, sources)
+            self.assertEqual({v["prim_path"] for v in lookup["instances"].values()},
+                             {"/Cabinet", "/CeilingPanel", "/Unnamed", "/WallPanel", "/WrongID"})
 
     @unittest.skipUnless(importlib.util.find_spec("mitsuba") and importlib.util.find_spec("pxr"),
                          "Requires the native Bitmap encoder and USD renderer")

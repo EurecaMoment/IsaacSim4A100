@@ -169,17 +169,22 @@ def _batch_sensor(specs, size):
     return batch
 
 
-def _ordered_mesh_scene(geometry):
+def _ordered_mesh_scene(geometry, sources):
     """Give each sampler index the same emitter on independent CUDA workers."""
     # The dictionary scene loader can reorder its children even with parallel=False.
     # Scene builds its emitter sampling table in Properties iteration order.
     properties = mi.Properties("scene")
+    prim_for_key = {source["prim"].replace("/", "_"): source["prim"] for source in sources}
     for name in sorted(geometry):
         if name == "type":
             continue
         child = geometry[name]
         if isinstance(child, dict):
             child = mi.load_dict({**child, "id": child.get("id", name)}, parallel=False)
+        if isinstance(child, mi.Shape) and child.id() not in (name, prim_for_key[name]):
+            # mi.Mesh's constructor takes a mesh name, independent of Object.id().
+            # A dictionary scene would assign its property key to an unnamed mesh.
+            child.set_id(name)
         properties[name] = child
     return mi.Scene(properties)
 
@@ -287,7 +292,7 @@ def render_stage(stage, camera_path, mode, output, size=512, spp=64, seed=42, ga
             dr.sync_thread()
         setup_timing["geometry_material_seconds"] = time.perf_counter() - tick
         tick = time.perf_counter()
-        compiled = (_ordered_mesh_scene(geometry) if render_backend == "cuda_ad_rgb" and mode == "mesh"
+        compiled = (_ordered_mesh_scene(geometry, sources) if render_backend == "cuda_ad_rgb" and mode == "mesh"
                     else mi.load_dict(geometry))
         if expected_backend != dr.JitBackend.Invalid:
             dr.sync_thread()
