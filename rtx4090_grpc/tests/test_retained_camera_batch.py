@@ -45,6 +45,12 @@ class RetainedCameraBatchTests(unittest.TestCase):
             reader.get_data.assert_called_once()
 
     def test_sixteen_fresh_views_use_bounded_groups_on_one_frozen_stage(self):
+        self.check_frozen_batch(defer_geometry=False)
+
+    def test_late_geometry_preserves_full_exposure_before_extra_frozen_step(self):
+        self.check_frozen_batch(defer_geometry=True)
+
+    def check_frozen_batch(self, defer_geometry):
         try:
             from pxr import Sdf, Usd, UsdGeom
         except ImportError:
@@ -96,7 +102,9 @@ class RetainedCameraBatchTests(unittest.TestCase):
         rep.orchestrator.get_sim_times_to_write.side_effect = [[], [(0, 1)]]
 
         def frozen_step(**kwargs):
-            self.assertEqual(len(set(products)), 1 if kwargs["rt_subframes"] == 1 else 8)
+            count = len(set(products))
+            self.assertIn(count, (1, 8))
+            data["rgb"].fill(0 if kwargs["rt_subframes"] == 1 and count == 8 else 125)
             rendered.extend(products)
             self.assertIn(kwargs["rt_subframes"], (1, 256))
             self.assertEqual(kwargs, {"rt_subframes": kwargs["rt_subframes"], "delta_time": 0.0, "pause_timeline": True})
@@ -116,9 +124,12 @@ class RetainedCameraBatchTests(unittest.TestCase):
         queue.gpu = 2
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, RTX4090_RETAINED_PRODUCT_LIMIT="8", RTX4090_RETAINED_TILED="0"), patch.dict(sys.modules, modules), patch(
                 "server.retained_sessions.asyncio.ensure_future", side_effect=lambda future: future):
+            settings_file = Path(tmp) / "operator.json"
+            settings_file.write_text(json.dumps({"defer_geometry": defer_geometry}))
+            os.environ["RTX4090_RETAINED_RENDER_SETTINGS"] = str(settings_file)
             result = RetainedSessions(Path(tmp), queue).scene_capture(stage, metadata, values, Path(tmp))
             self.assertEqual([call.kwargs["rt_subframes"] for call in rep.orchestrator.step_async.call_args_list],
-                             [1, 256, 256])
+                             [1, 256, 1, 256, 1] if defer_geometry else [1, 256, 256])
             self.assertEqual([g["initialized_capture_gate"] for g in result["render_groups"]], [True, False])
             self.assertEqual(len(set(rendered)), 16)
             self.assertEqual(result["render_launches"], 2)

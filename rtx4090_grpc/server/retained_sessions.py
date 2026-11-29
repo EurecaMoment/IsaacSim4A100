@@ -113,7 +113,9 @@ def camera_buffers(products, size, count, tiled):
     """Read each native AOV once per product and expose views over the returned buffers."""
     for product in products:
         # Device-backed render vars cross to host only when the finished frame is requested.
-        buffers = {key: reader.get_data(device="cpu") for key, reader in product["annotators"].items()}
+        buffers = dict(product.get("saved_buffers", {}))
+        buffers.update({key: reader.get_data(device="cpu") for key, reader in product["annotators"].items()
+                        if key not in buffers})
         if not tiled:
             yield buffers
             continue
@@ -135,7 +137,7 @@ def render_settings():
     options = {"product_limit": os.environ.get("RTX4090_RETAINED_PRODUCT_LIMIT", "8"),
                "warmup_frames": os.environ.get("RTX4090_RETAINED_WARMUP_FRAMES", "2"),
                "tiled": os.environ.get("RTX4090_RETAINED_TILED", "1") == "1",
-               "aov_device": "cuda"}
+               "aov_device": "cuda", "defer_geometry": False}
     path = os.environ.get("RTX4090_RETAINED_RENDER_SETTINGS")
     if path:
         overrides = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -144,7 +146,8 @@ def render_settings():
         options.update(overrides)
     options["product_limit"] = integer(options["product_limit"], "retained product limit", 1, 32)
     options["warmup_frames"] = integer(options["warmup_frames"], "warmup frames", 0, 120)
-    if type(options["tiled"]) is not bool or options["aov_device"] not in ("cpu", "cuda"):
+    if (type(options["tiled"]) is not bool or type(options["defer_geometry"]) is not bool
+            or options["aov_device"] not in ("cpu", "cuda")):
         raise ValueError("Invalid retained tile or AOV device setting")
     return options
 
@@ -161,16 +164,25 @@ def tiled_render_product(rep, cameras, size):
     return product
 
 
-def attach_capture_annotators(rep, products, product, names, device):
-    annotators = {}
-    products.append({"product": product, "annotators": annotators})
+def attach_capture_annotators(rep, item, names, device):
     for key, name in names.items():
         params = {"init_params": {"colorize": False}} if key in ("instance", "semantic") else {}
         if key in ("rgb", "depth", "range", "normals"):
             params["device"] = device
         annotator = rep.AnnotatorRegistry.get_annotator(name, **params)
-        annotators[key] = annotator
-        annotator.attach([product])
+        item["annotators"][key] = annotator
+        annotator.attach([item["product"]])
+
+
+def single_frozen_step(rep, queue):
+    step = asyncio.ensure_future(rep.orchestrator.step_async(rt_subframes=1, delta_time=0.0, pause_timeline=True))
+    deadline = time.monotonic() + float(os.environ.get("RTX4090_FRAME_TIMEOUT_SECONDS", "600"))
+    while not step.done():
+        queue.app.update()
+        if not step.done() and time.monotonic() > deadline:
+            step.cancel()
+            raise TimeoutError("Retained RTX frozen step timed out")
+    step.result()
 
 
 def initialize_capture_gate(rep, queue, camera, names, device, subframes):
@@ -181,16 +193,10 @@ def initialize_capture_gate(rep, queue, camera, names, device, subframes):
         return False
     products = []
     try:
-        product = rep.create.render_product(camera, (64, 64))
-        attach_capture_annotators(rep, products, product, names, device)
-        step = asyncio.ensure_future(rep.orchestrator.step_async(rt_subframes=1, delta_time=0.0, pause_timeline=True))
-        deadline = time.monotonic() + float(os.environ.get("RTX4090_FRAME_TIMEOUT_SECONDS", "600"))
-        while not step.done():
-            queue.app.update()
-            if not step.done() and time.monotonic() > deadline:
-                step.cancel()
-                raise TimeoutError("Retained RTX capture initialization timed out")
-        step.result()
+        item = {"product": rep.create.render_product(camera, (64, 64)), "annotators": {}}
+        products.append(item)
+        attach_capture_annotators(rep, item, names, device)
+        single_frozen_step(rep, queue)
     finally:
         queue._shutdown_frame_render({"products": products})
         queue.app.update()
@@ -343,6 +349,7 @@ class RetainedSessions(Sessions):
         tiled = len(views) > 1 and settings["tiled"] and callable(getattr(rep.create, "render_product_tiled", None))
         warmup_frames = settings["warmup_frames"]
         aov_device = f"cuda:{self.queue.gpu}" if settings["aov_device"] == "cuda" else "cpu"
+        geometry = {key: name for key, name in names.items() if key != "rgb"} if settings["defer_geometry"] else {}
         started = time.monotonic()
         print(f"RTX_RETAINED_GROUP first={start} count={len(views)} tiled={tiled} subframes={subframes} phase=attach", flush=True)
         try:
@@ -354,7 +361,9 @@ class RetainedSessions(Sessions):
                     product = tiled_render_product(rep, camera, size)
                 else:
                     product = rep.create.render_product(camera, (size, size))
-                attach_capture_annotators(rep, products, product, names, aov_device)
+                item = {"product": product, "annotators": {}}
+                products.append(item)
+                attach_capture_annotators(rep, item, {"rgb": "rgb"} if geometry else names, aov_device)
             attached = time.monotonic()
             print(f"RTX_RETAINED_GROUP first={start} phase=warmup", flush=True)
             for _ in range(warmup_frames):
@@ -397,6 +406,12 @@ class RetainedSessions(Sessions):
             loop_settings = capture_loop_settings()
             computes = {key: end - graph_counts[key] for key, node in nodes.items()
                         if type(end := node.get_compute_count()) is int and type(graph_counts[key]) is int}
+            if geometry:
+                for item in products:
+                    item["saved_buffers"] = {"rgb": np.array(item["annotators"]["rgb"].get_data(device="cpu"), copy=True)}
+                    attach_capture_annotators(rep, item, geometry, aov_device)
+                single_frozen_step(rep, self.queue)
+            annotated = time.monotonic()
             frames = []
             with frame_writer(len(views)) as submit:
                 for index, (view, samples) in enumerate(zip(views, camera_buffers(products, size, len(views), tiled)), start):
@@ -415,7 +430,8 @@ class RetainedSessions(Sessions):
                   "observed_subframes": segments, "after_last_sample_seconds": rendered - mark,
                   "annotator_compute_counts": computes, "warmup_frames": warmup_frames, "attach_seconds": attached - initialized,
                   "warmup_seconds": warmed - attached, "render_seconds": rendered - warmed,
-                  "write_seconds": written - rendered, "teardown_seconds": time.monotonic() - written}
+                  "geometry_step": bool(geometry), "geometry_seconds": annotated - rendered if geometry else 0.0,
+                  "write_seconds": written - annotated, "teardown_seconds": time.monotonic() - written}
         print(f"RTX_RETAINED_GROUP {timing}", flush=True)
         return frames, timing
 
