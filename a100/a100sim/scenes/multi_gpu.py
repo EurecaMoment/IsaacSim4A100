@@ -1,6 +1,7 @@
 """Four resident CUDA workers serve fresh camera jobs on a single frozen stage."""
 
 import json
+import os
 import re
 from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
@@ -81,22 +82,27 @@ def _log(task, rank):
 
 
 def _sample_groups(workers, executor, tasks, ready):
+    local_state = os.environ.get("A100SIM_LOCAL_STATE") or None
     for task in tasks:
-        with TemporaryDirectory(prefix="a100sim-linear-") as scratch:
-            pending = [
-                executor.submit(
-                    worker.call,
-                    {**task, "rank": rank, "linear_path": str(Path(scratch) / f"{rank}.npy")},
-                    _log(task, rank),
+        # Primary rays must use the same resident BVH as this camera's full-view exposure.
+        owner = task["index"] % len(workers)
+        with TemporaryDirectory(prefix="a100sim-linear-", dir=local_state) as scratch:
+            pending = []
+            for shard in range(len(workers)):
+                device = (owner + shard) % len(workers)
+                pending.append(
+                    executor.submit(
+                        workers[device].call,
+                        {**task, "rank": shard, "linear_path": str(Path(scratch) / f"{shard}.npy")},
+                        _log(task, device),
+                    )
                 )
-                for rank, worker in enumerate(workers)
-            ]
             # No worker may still own a film when its private directory is removed.
             wait(pending)
             shards = [future.result() for future in pending]
             output = Path(task["directory"]) / f"view_{task['index']}.png"
-            frame = workers[0].call(
-                {"operation": "merge", "shards": shards, "output": str(output), "spp": task["spp"]}, _log(task, 0)
+            frame = workers[owner].call(
+                {"operation": "merge", "shards": shards, "output": str(output), "spp": task["spp"]}, _log(task, owner)
             )
             ready(
                 {

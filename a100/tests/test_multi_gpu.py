@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import tempfile
 import threading
@@ -13,6 +14,9 @@ class TestMultiGpuCapture(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
+        self.local_state = self.root / "local-state"
+        self.local_state.mkdir()
+        self.enterContext(patch.dict(os.environ, A100SIM_LOCAL_STATE=str(self.local_state)))
         self.stage = self.root / "stage.usdc"
         self.stage.write_bytes(b"snapshot")
         self.instances = []
@@ -35,7 +39,10 @@ class TestMultiGpuCapture(unittest.TestCase):
             if task["operation"] == "merge":
                 self.assertTrue(all(Path(row["linear_path"]).is_file() for row in task["shards"]))
                 self.assertEqual(sum(row["spp"] for row in task["shards"]), task["spp"])
-                self.assertEqual(gpu, "4")
+                owner = task["shards"][0]
+                self.assertEqual(gpu, owner["gpu"])
+                self.assertEqual(log.name, f"capture-gpu-{int(gpu) - 4}.log")
+                self.assertTrue(all("annotations" not in shard for shard in task["shards"][1:]))
                 return {"image": task["output"], "spp": task["spp"], "annotations": task["shards"][0].get("annotations", {})}
             if gpu == self.fail_rank:
                 raise ValueError("shard failed")
@@ -87,18 +94,32 @@ class TestMultiGpuCapture(unittest.TestCase):
         self.assertEqual([f["annotation_gpu"] for f in result["frames"]], ["4", "5", "6", "7"] * 2)
         self.assertEqual(result["geometry_builds"], 4)
         self.assertEqual(json.loads((self.views / "capture-result.json").read_bytes()), result)
-        directory = self.job("shards", "sample_parallel", 2)
+        directory = self.job("shards", "sample_parallel", 8)
         progress.clear()
         sharded = self.capture.render(self.stage, directory, 2, progress.append)
         self.assertEqual(len(self.instances), 4)
         self.assertEqual(sharded["geometry_builds"], 0)
         self.assertEqual(sharded["frames"], [event["frame"] for event in progress])
         for i, frame in enumerate(sharded["frames"]):
-            self.assertEqual(frame["annotation_gpu"], "4")
+            full_view = result["frames"][i]
+            self.assertEqual(frame["annotation_gpu"], full_view["annotation_gpu"])
+            self.assertEqual([s["gpu"] for s in frame["gpu_shards"]], [str(4 + (i + s) % 4) for s in range(4)])
+            for field in ("gpu", "resident_worker_pid", "resident_scene_id", "geometry_cache_id"):
+                self.assertEqual(frame["gpu_shards"][0][field], full_view["gpu_shards"][0][field])
             self.assertEqual(frame["image"], str(directory / f"view_{i}.png"))
             self.assertEqual(frame["fusion"], "sample_weighted_linear_rgb")
             self.assertEqual([s["sample_start"] for s in frame["gpu_shards"]], [0, 64, 128, 192])
+            self.assertEqual([s["sample_count"] for s in frame["gpu_shards"]], [64] * 4)
+        self.assertTrue(all(path.parent.parent == self.local_state for path in self.films))
         self.assertTrue(all(not path.exists() for path in self.films))
+
+    def test_linear_films_use_system_temp_when_local_state_is_unset(self):
+        del os.environ["A100SIM_LOCAL_STATE"]
+        directory = self.job("default-temp", "sample_parallel", 1)
+        self.capture.render(self.stage, directory, 2)
+        self.assertEqual(len(self.films), 4)
+        self.assertTrue(all(path.resolve().parent.parent == Path(tempfile.gettempdir()).resolve() for path in self.films))
+        self.assertTrue(all(not path.parent.exists() for path in self.films))
 
     def test_failed_shard_is_never_published(self):
         directory = self.job("failed", "sample_parallel", 1)
