@@ -54,7 +54,7 @@ class RtxQueueWithFrameCapture(RtxQueue):
             "max_image_size": MAX_IMAGE_SIZE, "max_samples_per_pixel": MAX_SAMPLES_PER_PIXEL,
             "capabilities": ["multiview_final", "multiview_frames", "metric_depth",
                              "semantic_masks", "instance_masks", "visible_bboxes", "registered_mesh_npz",
-                             "native_operations", "native_task_api", "native_scene_sessions"],
+                             "native_operations", "native_task_api", "native_scene_sessions", "retained_view_publication"],
         }
 
     def _progress(self, **kw) -> None:
@@ -68,6 +68,11 @@ class RtxQueueWithFrameCapture(RtxQueue):
         if mgr is None:
             return False
         return mgr.is_cancelled(getattr(self, "_job_id", "") or "")
+
+    def publish_retained_frame(self, metadata, frame):
+        manager = self._manager()
+        if manager is not None:
+            manager.publish_retained_frame(self._job_id, metadata, frame)
 
     def run_one(self, item) -> None:
         job_id, payload = item
@@ -103,9 +108,7 @@ class RtxQueueWithFrameCapture(RtxQueue):
                 # phase 兜底：内存里没有的话用 state
                 record["phase"] = record.get("phase") or record.get("state", "")
                 # 先算 manifest 写进 record，再 persist —— 避免客户端在两次写之间查询拿到空 manifest
-                if record.get("state") in ("succeeded", "interrupted") \
-                        and "artifact_manifest" not in record:
-                    record["artifact_manifest"] = mgr._compute_manifest(job_id)
+                mgr.finish_record(job_id, record)
             with self.lock:
                 persist(directory / "job.json", record)
                 self.active = None

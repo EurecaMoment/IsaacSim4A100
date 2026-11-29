@@ -114,6 +114,13 @@ def _artifact_id(relative_path: str) -> str:
     return hashlib.sha1(relative_path.encode("utf-8")).hexdigest()[:16]
 
 
+def _manifest_entry(path: Path, output: Path) -> dict[str, Any]:
+    relative = path.relative_to(output).as_posix()
+    return {"artifact_id": _artifact_id(relative), "name": path.name,
+            "relative_path": relative, "size_bytes": path.stat().st_size,
+            "sha256": _sha256_file(path), "media_type": _media_type(path.suffix)}
+
+
 def _payload_digest(payload: dict[str, Any]) -> str:
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
@@ -304,6 +311,44 @@ class JobManager:
         event = self._cancel.get(job_id)
         return bool(event and event.is_set())
 
+    def publish_retained_frame(self, job_id: str, metadata: dict, frame: dict) -> None:
+        """Publish one closed, write-once RGB/NPZ/labels set and its calibration as one revision."""
+        directory = self._job_dir(job_id)
+        command = json.loads((directory / "request.json").read_text(encoding="utf-8"))["retained"]
+        args = command["arguments"]
+        if (command["operation"] != "scene.capture" or not args.get("annotations", True)
+                or metadata["session_id"] != args.get("session_id")):
+            raise ValueError("Frame publication requires its owning annotated scene capture")
+        order = {view["id"]: i for i, view in enumerate(args["camera_views"])}
+        index = order[frame["view_id"]]
+        if not frame.get("camera_world") or not frame.get("fov_degrees"):
+            raise ValueError("Published frames require camera calibration")
+        view_dir = directory / f"view_{index:02d}"
+        files = [Path(frame["image"]), Path(frame["annotations"]["arrays"]), Path(frame["annotations"]["labels"])]
+        entries = []
+        for path, name in zip(files, ("render.png", "annotations.npz", "labels.json")):
+            if path.resolve() != view_dir / name or not path.is_file() or path.stat().st_size == 0:
+                raise ValueError("Incomplete or misplaced capture artifact: " + name)
+            entries.append(_manifest_entry(path, self.output))
+        image, arrays, labels = ["artifact://" + item["artifact_id"] for item in entries]
+        ready = {**frame, "image": image, "annotations": {**frame["annotations"], "arrays": arrays, "labels": labels}}
+        with self.lock:
+            record = self._read_record(job_id)
+            if not record or record.get("state") != "running" or record.get("native_operation") != "scene.capture":
+                raise ValueError("Frame publisher is no longer running")
+            result = record.setdefault("native_result", {"session_id": metadata["session_id"],
+                                     "physics_tick": metadata["physics_tick"], "frames": []})
+            if result["physics_tick"] != metadata["physics_tick"]:
+                raise ValueError("Frame published at a different physics tick")
+            if any(item["view_id"] == ready["view_id"] for item in result["frames"]):
+                raise ValueError("A completed view cannot be replaced")
+            result["frames"].append(ready)
+            result["frames"].sort(key=lambda item: order[item["view_id"]])
+            record.setdefault("artifact_manifest", []).extend(entries)
+            record["published_frame_count"] = len(result["frames"])
+            self._write_record(job_id, record)
+            self._notify_watchers()
+
     def _merge_progress(self, record: dict[str, Any], job_id: str) -> None:
         """把内存进度覆盖到待落盘的 record（供 run_one 调用）。"""
         progress = self._progress.get(job_id)
@@ -375,11 +420,12 @@ class JobManager:
     # 产物清单
     # ------------------------------------------------------------------
 
-    def _compute_manifest(self, job_id: str) -> list[dict[str, Any]]:
+    def _compute_manifest(self, job_id: str, published=()) -> list[dict[str, Any]]:
         job_dir = self._job_dir(job_id)
         if not job_dir.is_dir():
             return []
         manifest: list[dict[str, Any]] = []
+        immutable = {item["relative_path"]: item for item in published}
         for path in sorted(job_dir.rglob("*")):
             if not path.is_file() or path.name in _META_FILES:
                 continue
@@ -387,15 +433,20 @@ class JobManager:
                 rel = path.relative_to(self.output)
             except ValueError:
                 continue
-            manifest.append({
-                "artifact_id": _artifact_id(rel.as_posix()),
-                "name": path.name,
-                "relative_path": rel.as_posix(),
-                "size_bytes": path.stat().st_size,
-                "sha256": _sha256_file(path),
-                "media_type": _media_type(path.suffix),
-            })
+            manifest.append(immutable.get(rel.as_posix()) or _manifest_entry(path, self.output))
         return manifest
+
+    def finish_record(self, job_id, record):
+        """Keep published revisions and use the ordinary complete manifest for successful jobs."""
+        latest = self._read_record(job_id) or {}
+        published = latest.get("artifact_manifest", [])
+        if latest.get("published_frame_count"):
+            record["published_frame_count"] = latest["published_frame_count"]
+            if record["state"] != "succeeded":
+                record["native_result"] = latest["native_result"]
+                record["artifact_manifest"] = published
+        if record["state"] in _DOWNLOADABLE and "artifact_manifest" not in record:
+            record["artifact_manifest"] = self._compute_manifest(job_id, published)
 
     def _finalize(self, job_id: str) -> None:
         """任务结束后：补全最终进度 + 计算产物清单并落盘。"""
@@ -411,10 +462,6 @@ class JobManager:
             self._write_record(job_id, record)
             self._notify_watchers()
 
-    def _manifest_index(self, job_id: str) -> dict[str, dict[str, Any]]:
-        record = self._read_record(job_id) or {}
-        return {a["artifact_id"]: a for a in record.get("artifact_manifest") or []}
-
     # ------------------------------------------------------------------
     # 下载
     # ------------------------------------------------------------------
@@ -426,11 +473,11 @@ class JobManager:
         if record is None:
             raise ArtifactNotFound(f"任务不存在: {job_id}")
         state = record.get("state")
-        if state not in _DOWNLOADABLE:
+        if state not in _DOWNLOADABLE and not record.get("published_frame_count"):
             raise JobNotReady(f"任务尚未成功，当前状态: {state}")
         if record.get("artifacts_released"):
             raise ArtifactReleased("artifacts_released: 任务产物已被清理")
-        index = self._manifest_index(job_id)
+        index = {a["artifact_id"]: a for a in record.get("artifact_manifest", [])}
         artifact = index.get(artifact_id)
         if artifact is None:
             raise ArtifactNotFound(f"artifact_id 不属于该任务: {artifact_id}")
@@ -494,6 +541,8 @@ class JobManager:
             record = self._read_record(job_id)
             if record is None:
                 raise ArtifactNotFound(f"任务不存在: {job_id}")
+            if record.get("native_operation") == "scene.capture" and record["state"] not in _TERMINAL:
+                raise JobNotReady("Capture acknowledgement requires a terminal job")
             if record.get("artifacts_released"):
                 # 幂等：已被保留期清理或之前 Ack 过，未释放任何新字节
                 return {"released": True, "freed_bytes": 0}
@@ -560,6 +609,8 @@ class JobManager:
                     continue
                 # 不管 acked 还是未 acked，到期都清理 —— 统一由保留期兜底
                 job_id = record.get("id") or path.parent.name
+                if self._downloads.get(job_id):
+                    continue
                 freed = self._delete_artifacts(job_id)
                 record.update(artifacts_released=True, freed_bytes=freed,
                               retention_released=True)
@@ -572,15 +623,16 @@ class JobManager:
     def watch_iter(self, job_id: str, is_active) -> Iterator[dict[str, Any]]:
         last_sig = None
         while is_active():
-            record = self.status(job_id)
-            if record is None:
-                return
-            sig = (record.get("state"), record.get("phase"),
-                   record.get("frames_done"), record.get("frames_total"))
-            if sig != last_sig:
-                yield record
-                last_sig = sig
-                if record.get("state") in _TERMINAL:
-                    return
             with self._watch_cond:
-                self._watch_cond.wait(0.5)
+                record = self.status(job_id)
+                if record is None:
+                    return
+                sig = (record.get("state"), record.get("phase"),
+                       record.get("frames_done"), record.get("frames_total"), record.get("published_frame_count"))
+                if sig == last_sig:
+                    self._watch_cond.wait(0.5)
+                    continue
+                last_sig = sig
+            yield record
+            if record.get("state") in _TERMINAL:
+                return

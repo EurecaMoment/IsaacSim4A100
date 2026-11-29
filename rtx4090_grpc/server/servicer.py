@@ -115,9 +115,10 @@ class SimulationServicer(pb_grpc.SimulationServiceServicer):
 
     # ------------------------------------------------------------------
     def DownloadArtifact(self, request: pb.DownloadArtifactRequest, context):
+        job_id = _valid_job_id(request.job_id, context)
         try:
             handle = self._manager.download_open(
-                request.job_id, request.artifact_id, request.offset, request.chunk_bytes
+                job_id, request.artifact_id, request.offset, request.chunk_bytes
             )
         except job_manager.ArtifactReleased as exc:
             context.abort(grpc.StatusCode.NOT_FOUND, str(exc))
@@ -139,6 +140,8 @@ class SimulationServicer(pb_grpc.SimulationServiceServicer):
             result = self._manager.ack(job_id)
         except job_manager.ArtifactNotFound as exc:
             context.abort(grpc.StatusCode.NOT_FOUND, str(exc))
+        except job_manager.JobNotReady as exc:
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(exc))
         return pb.AckJobResponse(
             released=bool(result["released"]),
             freed_bytes=int(result["freed_bytes"]),

@@ -80,7 +80,8 @@ def native_receipt(record):
               "interrupted": native.INTERRUPTED, "failed": native.FAILED}
     job = native.Job(job_id=record["id"], request_id=record.get("request_id", ""),
         operation="extension." + record["native_operation"], state=states[state],
-        revision={"queued": 1, "running": 2}.get(state, 3), created_at_unix=record.get("queued_at", 0),
+        revision={"queued": 1, "running": 2}.get(state, 3) + record.get("published_frame_count", 0),
+        created_at_unix=record.get("queued_at", 0),
         result=record.get("native_result", {}))
     if state == "interrupted" and record.get("error") == "cancelled by client":
         job.state = native.CANCELLED
