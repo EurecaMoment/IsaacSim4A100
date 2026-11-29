@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from threading import Event, get_ident
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -55,7 +56,7 @@ class RetainedCameraBatchTests(unittest.TestCase):
             from pxr import Sdf, Usd, UsdGeom
         except ImportError:
             self.skipTest("OpenUSD required")
-        from server.retained_sessions import RetainedSessions
+        from server.retained_sessions import RetainedSessions, write_annotated_frame
 
         stage = Usd.Stage.CreateInMemory()
         subject = UsdGeom.Cube.Define(stage, "/Subject").GetPrim()
@@ -100,11 +101,34 @@ class RetainedCameraBatchTests(unittest.TestCase):
 
         rep.AnnotatorRegistry.get_annotator.side_effect = annotator
         rep.orchestrator.get_sim_times_to_write.side_effect = [[], [(0, 1)]]
+        kit_thread = get_ident()
+        writer_blocked = Event()
+        second_group_rendering = Event()
+
+        def write_frame(image, path, arrays, arrays_path, ready, frame):
+            self.assertNotEqual(get_ident(), kit_thread)
+            if frame["view_id"] == "angle-7":
+                writer_blocked.set()
+                self.assertTrue(second_group_rendering.wait(10), "GPU waited for previous group's last writer")
+            write_annotated_frame(image, path, arrays, arrays_path, ready, frame)
+
+        exposures = []
 
         def frozen_step(**kwargs):
+            self.assertEqual(get_ident(), kit_thread)
             count = len(set(products))
             self.assertIn(count, (1, 8))
-            data["rgb"].fill(0 if kwargs["rt_subframes"] == 1 and count == 8 else 125)
+            if kwargs["rt_subframes"] == 256:
+                if exposures:
+                    self.assertTrue(writer_blocked.wait(10))
+                    self.assertNotIn("angle-7", [c.args[1]["view_id"] for c in queue.publish_retained_frame.call_args_list])
+                    # Replicator can recycle the previous group's buffers even while its writer is blocked.
+                    data["rgb"].fill(79)
+                    depth[1, 1] = 4.5
+                    second_group_rendering.set()
+                exposures.append(count)
+            elif count == 8:
+                data["rgb"].fill(0)
             rendered.extend(products)
             self.assertIn(kwargs["rt_subframes"], (1, 256))
             self.assertEqual(kwargs, {"rt_subframes": kwargs["rt_subframes"], "delta_time": 0.0, "pause_timeline": True})
@@ -122,12 +146,27 @@ class RetainedCameraBatchTests(unittest.TestCase):
         queue = MagicMock()
         queue._shutdown_frame_render.side_effect = lambda ctx: products.clear()
         queue.gpu = 2
+
+        def check_publication(meta, frame):
+            with Image.open(frame["image"]) as image:
+                image.load()
+            with np.load(frame["annotations"]["arrays"]) as arrays:
+                self.assertEqual(arrays["normal_world"].shape, (64, 64, 3))
+            self.assertTrue(json.loads(Path(frame["annotations"]["labels"]).read_text())["instances"])
+
+        queue.publish_retained_frame.side_effect = check_publication
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, RTX4090_RETAINED_PRODUCT_LIMIT="8", RTX4090_RETAINED_TILED="0"), patch.dict(sys.modules, modules), patch(
-                "server.retained_sessions.asyncio.ensure_future", side_effect=lambda future: future):
+                "server.retained_sessions.asyncio.ensure_future", side_effect=lambda future: future), patch(
+                "server.retained_sessions.write_annotated_frame", new=write_frame):
             settings_file = Path(tmp) / "operator.json"
             settings_file.write_text(json.dumps({"defer_geometry": defer_geometry}))
             os.environ["RTX4090_RETAINED_RENDER_SETTINGS"] = str(settings_file)
             result = RetainedSessions(Path(tmp), queue).scene_capture(stage, metadata, values, Path(tmp))
+            first, second = result["render_groups"]
+            self.assertLessEqual(first["readback_complete_unix"], second["render_start_unix"])
+            self.assertLessEqual(second["render_start_unix"], first["last_write_unix"])
+            self.assertGreaterEqual(first["writer_tail_seconds"], 0)
+            self.assertGreaterEqual(result["writer_drain_seconds"], 0)
             self.assertEqual([call.kwargs["rt_subframes"] for call in rep.orchestrator.step_async.call_args_list],
                              [1, 256, 1, 256, 1] if defer_geometry else [1, 256, 256])
             self.assertEqual([g["initialized_capture_gate"] for g in result["render_groups"]], [True, False])
@@ -146,24 +185,43 @@ class RetainedCameraBatchTests(unittest.TestCase):
             self.assertEqual(result["physics_tick"], 180)
             self.assertEqual(queue._shutdown_frame_render.call_count, 3)
             self.assertEqual([frame["view_id"] for frame in result["frames"]], [v["id"] for v in views])
-            for view, frame in zip(views, result["frames"]):
+            for i, (view, frame) in enumerate(zip(views, result["frames"])):
                 np.testing.assert_allclose(np.asarray(frame["camera_world"])[:3, 3], view["position"], atol=1e-6)
                 self.assertAlmostEqual(frame["fov_degrees"], math.degrees(2 * math.atan(18 / 35)), places=4)
                 self.assertFalse(stage.GetPrimAtPath(frame["camera"]))
                 with Image.open(frame["image"]) as image:
                     self.assertEqual(image.size, (64, 64))
-                    self.assertEqual(image.getpixel((0, 0)), (125, 125, 125))
+                    self.assertEqual(image.getpixel((0, 0)), (125,) * 3 if i < 8 else (79,) * 3)
                 with np.load(frame["annotations"]["arrays"]) as arrays:
                     self.assertEqual(set(arrays.files),
                                      {"depth_m", "range_m", "normal_world", "valid", "instance_id", "semantic_id"})
                     self.assertEqual(arrays["instance_id"].dtype, np.uint32)
                     np.testing.assert_array_equal(arrays["instance_id"], ids)
                     self.assertEqual(arrays["depth_m"][0, 0], 0)
-                    self.assertEqual(arrays["depth_m"][1, 1], 2.5)
+                    self.assertEqual(arrays["depth_m"][1, 1], 2.5 if i < 8 else 4.5)
                 labels = json.loads(Path(frame["annotations"]["labels"]).read_text())
                 self.assertEqual(labels["instances"]["23"]["semantic_label"], "sofa")
             self.assertEqual(stage.GetRootLayer().ExportToString(), original)
             self.assertEqual(len(stage.GetSessionLayer().subLayerPaths), 0)
+
+    def test_final_annotation_write_error_reaches_caller_before_success(self):
+        try:
+            from pxr import Usd
+        except ImportError:
+            self.skipTest("OpenUSD required")
+        from server.png_writer import frame_writer
+        from server.retained_sessions import write_annotated_frame
+
+        ready = MagicMock()
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Path(tmp) / "rgb.png"
+            missing_parent = Path(tmp) / "missing" / "annotations.npz"
+            with self.assertRaises(FileNotFoundError):
+                with frame_writer(4) as submit:
+                    submit(write_annotated_frame, np.zeros((8, 8, 3), np.uint8), image, {},
+                           missing_parent, ready, {"view_id": "last"})
+            self.assertTrue(image.is_file())
+            ready.assert_not_called()
 
     def test_same_snapshot_is_opened_once_and_camera_cleanup_survives_failure(self):
         try:

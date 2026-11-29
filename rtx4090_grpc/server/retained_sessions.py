@@ -71,8 +71,7 @@ def capture_view(samples, directory, size, info, submit, ready):
               "native_rtx": True, "cpu_fallback": False, "replicator": True,
               "render_backend": "omni.hydra.rtx", "renderer": "RayTracedLighting"}
     if "depth" not in samples:
-        submit(encode_png, rgb, path)
-        return result
+        return result, submit(encode_png, rgb, path)
     depth = np.asarray(samples["depth"], dtype=np.float32).reshape(size, size)
     ranges = np.asarray(samples["range"], dtype=np.float32).reshape(size, size)
     normals = np.asarray(samples["normals"], dtype=np.float32)[..., :3]
@@ -105,8 +104,7 @@ def capture_view(samples, directory, size, info, submit, ready):
               "classes": classes, "instances": instances}
     persist(labels_path, labels)
     result["annotations"] = {"arrays": str(arrays_path), "labels": str(labels_path)}
-    submit(write_annotated_frame, rgb, path, arrays, arrays_path, ready, result)
-    return result
+    return result, submit(write_annotated_frame, rgb, path, arrays, arrays_path, ready, result)
 
 
 def camera_buffers(products, size, count, tiled):
@@ -331,18 +329,36 @@ class RetainedSessions(Sessions):
         ready = partial(self.queue.publish_retained_frame, metadata) if "camera_views" in values and annotations else None
         groups = []
         frames = []
-        for start in range(0, len(views), limit):
-            group = views[start:start + limit]
-            self.queue._progress(phase="rendering", frames_done=start, frames_total=len(views))
-            results, timing = self._render_group(group, start, directory, size, subframes, names, ready, settings)
-            frames.extend(results)
-            groups.append(timing)
-            self.queue._progress(phase="rendering", frames_done=len(frames), frames_total=len(views))
+        group_writes = []
+        self.queue._progress(phase="rendering", frames_done=0, frames_total=len(views))
+        # Replicator objects stay on the Kit thread. Only owned CPU copies can outlive a group's products.
+        with frame_writer(len(views)) as submit:
+            for start in range(0, len(views), limit):
+                group = views[start:start + limit]
+                results, timing, readback_end, writes = self._render_group(
+                    group, start, directory, size, subframes, names, ready, settings, submit)
+                frames.extend(results)
+                groups.append(timing)
+                group_writes.append((readback_end, writes))
+                if ready is None:  # Annotated retained captures publish progress after each completed writer.
+                    done = sum(future.done() and future.exception() is None
+                               for _, previous in group_writes for future in previous)
+                    self.queue._progress(phase="rendering", frames_done=done, frames_total=len(views))
+            drain_start = time.monotonic()
+        drain_seconds = time.monotonic() - drain_start
+        for timing, (readback_end, writes) in zip(groups, group_writes):
+            last_write, last_write_unix = max(future.result() for future in writes)
+            timing["last_write_unix"] = last_write_unix
+            timing["writer_tail_seconds"] = max(0.0, last_write - readback_end)
+            timing["write_seconds"] = timing["readback_seconds"] + timing["writer_tail_seconds"]
+            print(f"RTX_RETAINED_GROUP {timing}", flush=True)
+        self.queue._progress(phase="rendering", frames_done=len(frames), frames_total=len(views))
         return {"frames": frames, "physics_tick": metadata["physics_tick"], "cpu_fallback": False,
                 "native_rtx": True, "replicator": True, "render_groups": groups,
-                "render_launches": len(groups), "camera_parallelism": min(limit, len(views))}
+                "writer_drain_seconds": drain_seconds, "render_launches": len(groups),
+                "camera_parallelism": min(limit, len(views))}
 
-    def _render_group(self, views, start, directory, size, subframes, names, ready, settings):
+    def _render_group(self, views, start, directory, size, subframes, names, ready, settings, submit):
         import omni.replicator.core as rep
 
         products = []
@@ -413,12 +429,15 @@ class RetainedSessions(Sessions):
                 single_frozen_step(rep, self.queue)
             annotated = time.monotonic()
             frames = []
-            with frame_writer(len(views)) as submit:
-                for index, (view, samples) in enumerate(zip(views, camera_buffers(products, size, len(views), tiled)), start):
-                    target = directory / f"view_{index:02d}"
-                    target.mkdir()
-                    frames.append(capture_view(samples, target, size, {**view, "rt_subframes": subframes}, submit, ready))
-            written = time.monotonic()
+            writes = []
+            for index, (view, samples) in enumerate(zip(views, camera_buffers(products, size, len(views), tiled)), start):
+                target = directory / f"view_{index:02d}"
+                target.mkdir()
+                frame, future = capture_view(samples, target, size, {**view, "rt_subframes": subframes}, submit, ready)
+                frames.append(frame)
+                writes.append(future)
+            readback_end = time.monotonic()
+            readback_unix = time.time()
         finally:
             self.queue._shutdown_frame_render({"products": products})
             if tiled:
@@ -431,7 +450,7 @@ class RetainedSessions(Sessions):
                   "annotator_compute_counts": computes, "warmup_frames": warmup_frames, "attach_seconds": attached - initialized,
                   "warmup_seconds": warmed - attached, "render_seconds": rendered - warmed,
                   "geometry_step": bool(geometry), "geometry_seconds": annotated - rendered if geometry else 0.0,
-                  "write_seconds": written - annotated, "teardown_seconds": time.monotonic() - written}
-        print(f"RTX_RETAINED_GROUP {timing}", flush=True)
-        return frames, timing
+                  "readback_seconds": readback_end - annotated, "readback_complete_unix": readback_unix,
+                  "teardown_seconds": time.monotonic() - readback_end}
+        return frames, timing, readback_end, writes
 
