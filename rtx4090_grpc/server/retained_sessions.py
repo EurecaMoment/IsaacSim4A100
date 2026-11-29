@@ -133,8 +133,8 @@ def render_settings():
     """Snapshot operator settings once per job, including optional atomically replaced overrides."""
     options = {"product_limit": os.environ.get("RTX4090_RETAINED_PRODUCT_LIMIT", "8"),
                "warmup_frames": os.environ.get("RTX4090_RETAINED_WARMUP_FRAMES", "2"),
-               "tiled": os.environ.get("RTX4090_RETAINED_TILED", "0") == "1",
-               "aov_device": "cpu"}
+               "tiled": os.environ.get("RTX4090_RETAINED_TILED", "1") == "1",
+               "aov_device": "cuda"}
     path = os.environ.get("RTX4090_RETAINED_RENDER_SETTINGS")
     if path:
         overrides = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -146,6 +146,18 @@ def render_settings():
     if type(options["tiled"]) is not bool or options["aov_device"] not in ("cpu", "cuda"):
         raise ValueError("Invalid retained tile or AOV device setting")
     return options
+
+
+def tiled_render_product(rep, cameras, size):
+    import carb
+
+    # Unique Hydra texture names prevent a previous group's camera relationship from
+    # being reused after the group count or resolution changes on the retained stage.
+    product = rep.create.render_product_tiled(cameras, (size, size), name=f"Retained_{uuid4().hex}")
+    settings = carb.settings.get_settings()
+    settings.set_int("/rtx/viewTile/resolution/0", size)
+    settings.set_int("/rtx/viewTile/resolution/1", size)
+    return product
 
 
 class RetainedSessions(Sessions):
@@ -276,21 +288,16 @@ class RetainedSessions(Sessions):
         import omni.replicator.core as rep
 
         products = []
-        tiled = len(views) > 1 and settings["tiled"]
+        tiled = len(views) > 1 and settings["tiled"] and callable(getattr(rep.create, "render_product_tiled", None))
         warmup_frames = settings["warmup_frames"]
+        aov_device = f"cuda:{self.queue.gpu}" if settings["aov_device"] == "cuda" else "cpu"
         started = time.monotonic()
         print(f"RTX_RETAINED_GROUP first={start} count={len(views)} tiled={tiled} subframes={subframes} phase=attach", flush=True)
         try:
             cameras = [view["camera"] for view in views]
             for camera in ([cameras] if tiled else cameras):
                 if tiled:
-                    import carb
-
-                    product = rep.create.render_product_tiled(camera, (size, size), name=f"Retained_{uuid4().hex}")
-                    # The factory switches to auto tile sizing. Set the actual size for this
-                    # atlas so Hydra can change grid layout across captures of the same stage.
-                    carb.settings.get_settings().set_int("/rtx/viewTile/resolution/0", size)
-                    carb.settings.get_settings().set_int("/rtx/viewTile/resolution/1", size)
+                    product = tiled_render_product(rep, camera, size)
                 else:
                     product = rep.create.render_product(camera, (size, size))
                 annotators = {}
@@ -298,7 +305,7 @@ class RetainedSessions(Sessions):
                 for key, name in names.items():
                     params = {"init_params": {"colorize": False}} if key in ("instance", "semantic") else {}
                     if key in ("rgb", "depth", "range", "normals"):
-                        params["device"] = settings["aov_device"]
+                        params["device"] = aov_device
                     annotator = rep.AnnotatorRegistry.get_annotator(name, **params)
                     annotators[key] = annotator
                     annotator.attach([product])
@@ -355,7 +362,7 @@ class RetainedSessions(Sessions):
             if tiled:
                 self.queue.app.update()
         timing = {"first_view": start, "views": len(views), "render_products": len(products), "tiled": tiled,
-                  "aov_device": settings["aov_device"], "render_start_unix": render_start_unix,
+                  "aov_device": aov_device, "render_start_unix": render_start_unix,
                   "observed_subframes": segments, "after_last_sample_seconds": rendered - mark,
                   "annotator_compute_counts": computes, "warmup_frames": warmup_frames, "attach_seconds": attached - started,
                   "warmup_seconds": warmed - attached, "render_seconds": rendered - warmed,

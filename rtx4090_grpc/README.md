@@ -123,6 +123,13 @@ ISAAC_GPU=1 bash scripts/system/run_server.sh      # 临时换卡
 | `ISAAC_SIM_DIR` | 复用 `rtx4090/.env` | Isaac Sim 安装目录 |
 | `ISAAC_GPU` | 复用 `rtx4090/.env` | 物理 GPU 序号 |
 | `RTX4090_GRPC_STATE_ROOT` | `<本目录>/state` | 产物根目录 |
+| `RTX4090_RETAINED_RENDER_SETTINGS` | 未设置 | 服务端 JSON 文件路径，每个持久场景采集作业开始时读取一次 |
+
+持久场景采集的默认渲染配置为 `{"product_limit":8,"tiled":true,"warmup_frames":2,"aov_device":"cuda"}`。
+每组机位共用一个原生平铺渲染目标，按请求的子帧数在同一冻结物理帧内渲染。颜色、深度、距离和法线暂存在
+`ISAAC_GPU` 指定的同一张显卡上，完成后读取每台相机的完整图像和标注。作业回执中的 `render_groups`
+记录实际 GPU、组大小、原生子帧分段和写出时间。将配置文件中的 `product_limit` 调为 16 可在一组中采集 16 个机位。
+服务支持原子替换该文件，正在运行的作业沿用启动时读取的配置。
 
 `scripts/system/run_server.sh` 会先读 `rtx4090/.env`（仅当 `ISAAC_SIM_DIR` 未设置），再读本目录 `.env`，
 使 gRPC 参数与引擎参数互不覆盖。

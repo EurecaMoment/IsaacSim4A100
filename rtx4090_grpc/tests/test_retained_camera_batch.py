@@ -22,7 +22,17 @@ class RetainedCameraBatchTests(unittest.TestCase):
             from pxr import Usd
         except ImportError:
             self.skipTest("OpenUSD required")
-        from server.retained_sessions import camera_buffers
+        from server.retained_sessions import camera_buffers, tiled_render_product
+
+        renderer, carb = MagicMock(), MagicMock()
+        with patch.dict(sys.modules, {"carb": carb}):
+            tiled_render_product(renderer, ["/a", "/b"], 128)
+            tiled_render_product(renderer, ["/c", "/d", "/e"], 256)
+        calls = renderer.create.render_product_tiled.call_args_list
+        self.assertNotEqual(calls[0].kwargs["name"], calls[1].kwargs["name"])
+        self.assertEqual(calls[1].args, (["/c", "/d", "/e"], (256, 256)))
+        self.assertEqual([c.args[1] for c in carb.settings.get_settings().set_int.call_args_list],
+                         [128, 128, 256, 256])
 
         values = np.arange(24, dtype=np.uint32).reshape(4, 6)
         readers = {"rgb": MagicMock(), "instance": MagicMock()}
@@ -97,13 +107,15 @@ class RetainedCameraBatchTests(unittest.TestCase):
                    "omni.timeline": omni.timeline, "isaacsim.core.experimental.utils.semantics": semantics}
         queue = MagicMock()
         queue._shutdown_frame_render.side_effect = lambda ctx: products.clear()
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, RTX4090_RETAINED_PRODUCT_LIMIT="8"), patch.dict(sys.modules, modules), patch(
+        queue.gpu = 2
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, RTX4090_RETAINED_PRODUCT_LIMIT="8", RTX4090_RETAINED_TILED="0"), patch.dict(sys.modules, modules), patch(
                 "server.retained_sessions.asyncio.ensure_future", side_effect=lambda future: future):
             result = RetainedSessions(Path(tmp), queue).scene_capture(stage, metadata, values, Path(tmp))
             self.assertEqual(rep.orchestrator.step_async.call_count, 2)
             self.assertEqual(len(set(rendered)), 16)
             self.assertEqual(result["render_launches"], 2)
             self.assertEqual(result["camera_parallelism"], 8)
+            self.assertEqual(result["render_groups"][0]["aov_device"], "cuda:2")
             self.assertEqual(queue.publish_retained_frame.call_count, 16)
             for call in queue.publish_retained_frame.call_args_list:
                 meta, frame = call.args
