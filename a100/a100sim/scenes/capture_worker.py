@@ -24,8 +24,15 @@ def run_capture(stage, metadata, values, directory):
     validate_retained_poses(stage, metadata["observation"]["bodies"])
     with capture_camera_views(stage, values) as (cameras, view_ids):
         rendered = render_stage(
-            stage, cameras[0], "mesh", directory, size=size, spp=spp,
-            annotations=values.get("annotations", True), cameras=cameras, individual_views=True,
+            stage,
+            cameras[0],
+            "mesh",
+            directory,
+            size=size,
+            spp=spp,
+            annotations=values.get("annotations", True),
+            cameras=cameras,
+            individual_views=True,
         )
     frames = rendered["frames"]
     for index, frame in enumerate(frames):
@@ -37,8 +44,18 @@ def run_capture(stage, metadata, values, directory):
                 frame["annotations"][key] = str(directory / frame["annotations"][key])
     return {
         "frames": frames,
-        **{key: rendered[key] for key in ("geometry_builds", "render_launches", "camera_parallelism",
-                                           "setup_seconds", "render_seconds", "annotation_seconds") if key in rendered},
+        **{
+            key: rendered[key]
+            for key in (
+                "geometry_builds",
+                "render_launches",
+                "camera_parallelism",
+                "setup_seconds",
+                "render_seconds",
+                "annotation_seconds",
+            )
+            if key in rendered
+        },
         "physics_tick": metadata["physics_tick"],
         "cpu_fallback": any(frame.get("cpu_fallback", False) for frame in frames),
     }

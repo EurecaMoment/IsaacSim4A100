@@ -31,7 +31,11 @@ def _view_definitions(views):
     definitions = []
     for view in views:
         if not isinstance(view, dict) or view.keys() - {
-            "id", "position", "target", "focal_length_mm", "horizontal_aperture_mm"
+            "id",
+            "position",
+            "target",
+            "focal_length_mm",
+            "horizontal_aperture_mm",
         }:
             raise ValueError("Unknown camera view field or invalid definition")
         identity = view.get("id")

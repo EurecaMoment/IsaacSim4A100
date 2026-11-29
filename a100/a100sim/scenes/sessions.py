@@ -69,8 +69,11 @@ class Sessions:
             context = omni.usd.get_context()
             retained_path = home / "stage.usdc"
             stage = context.get_stage() if frozen_capture and identity == self._frozen_session else None
-            if (stage is None or stage != self._frozen_stage
-                    or Path(stage.GetRootLayer().realPath).resolve() != retained_path.resolve()):
+            if (
+                stage is None
+                or stage != self._frozen_stage
+                or Path(stage.GetRootLayer().realPath).resolve() != retained_path.resolve()
+            ):
                 if not context.open_stage(str(retained_path)):
                     raise ValueError("The retained stage could not be opened")
                 stage = context.get_stage()
