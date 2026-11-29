@@ -8,7 +8,7 @@ import zipfile
 from pathlib import Path
 
 import numpy as np
-from pxr import Gf, Sdf, Usd, UsdGeom, UsdLux
+from pxr import Gf, Sdf, Usd, UsdGeom, UsdLux, UsdShade
 
 from a100sim.scenes.physics_state import validate_retained_poses
 from a100sim.scenes.sessions import Sessions, prim_path
@@ -112,6 +112,36 @@ class RetainedSessions(Sessions):
     def mdl_library(self):
         return Path(os.environ["ISAAC_SIM_DIR"]) / "kit/mdl/core/Base"
 
+    def _resolve_omnipbr(self, stage):
+        """Resolve the installed MDL module and repair old BenchForge string subidentifiers."""
+        resolved = []
+        layer = stage.GetEditTarget().GetLayer()
+        for prim in stage.Traverse():
+            if not prim.IsA(UsdShade.Shader):
+                continue
+            shader = UsdShade.Shader(prim)
+            source = shader.GetSourceAsset("mdl")
+            if not source or source.path != "OmniPBR.mdl":
+                continue
+            attr = prim.GetAttribute("info:mdl:sourceAsset:subIdentifier")
+            if not attr or attr.Get() != "OmniPBR":
+                continue
+            if attr.GetTypeName() == Sdf.ValueTypeNames.String:
+                # GetSourceAssetSubIdentifier only reads tokens. An authored string of the
+                # same spelling is invisible to MDL discovery; create the correct typed spec
+                # in this job's anonymous render layer without editing the source layer.
+                spec = Sdf.CreatePrimInLayer(layer, prim.GetPath())
+                token = Sdf.AttributeSpec(spec, attr.GetName(), Sdf.ValueTypeNames.Token, Sdf.VariabilityUniform)
+                token.default = "OmniPBR"
+            if shader.GetSourceAssetSubIdentifier("mdl") != "OmniPBR":
+                raise ValueError(f"Cannot resolve OmniPBR shader subidentifier on {prim.GetPath()}")
+            path = Path(source.resolvedPath) if source.resolvedPath else self.mdl_library() / "OmniPBR.mdl"
+            if not path.is_file():
+                raise ValueError(f"OmniPBR material module is unavailable: {path}")
+            shader.SetSourceAsset(Sdf.AssetPath(str(path)), "mdl")
+            resolved.append(str(prim.GetPath()))
+        return resolved
+
     def scene_preview(self, stage, metadata, values, directory):
         if set(values) - {"camera", "size", "spp"}:
             raise ValueError("Unsupported preview fields")
@@ -133,11 +163,15 @@ class RetainedSessions(Sessions):
         if set(values) - {"cameras", "camera_views", "size", "spp", "annotations"}:
             raise ValueError("Unsupported capture fields")
         with capture_camera_views(stage, values) as (cameras, view_ids), rtx_light_units(stage):
+            resolved = self._resolve_omnipbr(stage)
             views = [calibration(stage, camera) for camera in cameras]
             if view_ids is not None:
                 for view, view_id in zip(views, view_ids):
                     view["view_id"] = view_id
-            return self._render_views(stage, metadata, values, directory, views)
+            result = self._render_views(stage, metadata, values, directory, views)
+            if resolved:
+                result["resolved_omnipbr_shaders"] = resolved
+            return result
 
     def _render_views(self, stage, metadata, values, directory, views):
         import omni.timeline
