@@ -209,7 +209,8 @@ def _write_camera_group(views, metrics, started, on_view):
 
 
 def render_stage(stage, camera_path, mode, output, size=512, spp=64, seed=42, gaussian_gain=1.0,
-                 annotations=False, cameras=None, individual_views=False, on_view=None, resident_cache=None):
+                 annotations=False, cameras=None, individual_views=False, on_view=None, resident_cache=None,
+                 _linear_partition=None, _annotation_prefix=None):
     if mi.variant() not in {"cuda_ad_rgb", "llvm_ad_rgb", "scalar_rgb"}:
         raise RuntimeError("Render variant must be cuda_ad_rgb, llvm_ad_rgb, or scalar_rgb")
     expected_backend = {
@@ -247,6 +248,8 @@ def render_stage(stage, camera_path, mode, output, size=512, spp=64, seed=42, ga
         "film": {"type": "hdrfilm", "width": size, "height": size, "pixel_format": "rgb",
                  "rfilter": {"type": "box"}},
     }
+    if _linear_partition is not None:
+        base_sensor["sampler"] = {"type": "independent"}
     group_size, pass_spp = _render_budget(render_backend, size, len(cameras) if cameras is not None else 1, spp)
     integrator_config = {"type": "a100_hybrid_path" if mode == "gaussian" else "path", "max_depth": 6}
     if pass_spp < spp:
@@ -312,14 +315,23 @@ def render_stage(stage, camera_path, mode, output, size=512, spp=64, seed=42, ga
         render_seconds = time.perf_counter() - tick
         output.parent.mkdir(parents=True, exist_ok=True)
         t_write = time.perf_counter()
-        mi.util.write_bitmap(str(output), image, write_async=False)
+        if _linear_partition is None:
+            mi.util.write_bitmap(str(output), image, write_async=False)
+            product = {"image": output.name}
+        else:
+            from .sample_shards import write_linear_film
+            write_linear_film(output, image)
+            product = {**_linear_partition, "linear_path": str(output.resolve()),
+                       "stage_identifier": stage.GetRootLayer().identifier, "samples_per_pass": pass_spp}
         write_seconds = time.perf_counter() - t_write
         annotation_started = time.perf_counter()
         annotation_result = None
         if annotations:
             from .annotations import capture_primary_surfaces
 
-            annotation_result = capture_primary_surfaces(scene, stage, sources, camera_world, output.with_suffix(""),
+            prefix = output.with_suffix("") if _annotation_prefix is None else Path(_annotation_prefix).resolve()
+            prefix.parent.mkdir(parents=True, exist_ok=True)
+            annotation_result = capture_primary_surfaces(scene, stage, sources, camera_world, prefix,
                                                          sensor=sensor, surface_ids=surface_ids)
         return {
             **geometry_metrics,
@@ -335,7 +347,7 @@ def render_stage(stage, camera_path, mode, output, size=512, spp=64, seed=42, ga
             "gaussian_gain": float(gaussian_gain) if mode == "gaussian" else None,
             "setup_seconds": setup_seconds,
             "render_seconds": render_seconds,
-            "image": output.name,
+            **product,
             "camera": camera_path,
             "camera_world": camera_world.tolist(),
             "fov_degrees": fov,
@@ -430,3 +442,23 @@ def render_cameras(stage, cameras, directory, size=512, spp=32, annotations=True
     """Render simultaneous camera views while sharing scene/BVH and CUDA work."""
     return render_stage(stage, cameras[0], "mesh", directory, size=size, spp=spp,
                         annotations=annotations, cameras=cameras)
+
+
+def render_sample_shard(stage, camera_path, *, size, total_spp, shard_index, shard_count, output,
+                        seed=42, resident_cache=None, annotation_prefix=None):
+    """Expose one camera on this worker's GPU and persist its unquantized linear sample mean."""
+    from .sample_shards import sample_partition
+
+    partition = sample_partition(total_spp, shard_index, shard_count, seed)
+    if type(size) is not int or not 64 <= size <= 2048:
+        raise ValueError("Sample shard image size must be 64 to 2048")
+    if mi.variant() != "cuda_ad_rgb":
+        raise ValueError("GPU sample sharding requires cuda_ad_rgb")
+    if annotation_prefix is not None and shard_index != 0:
+        raise ValueError("Only sample shard zero can export annotations")
+    output = Path(output)
+    if output.suffix != ".npy":
+        raise ValueError("A sample shard requires a private .npy output file")
+    return render_stage(stage, camera_path, "mesh", output, size=size, spp=partition["spp"],
+                        seed=partition["seed"], annotations=annotation_prefix is not None,
+                        resident_cache=resident_cache, _linear_partition=partition, _annotation_prefix=annotation_prefix)
