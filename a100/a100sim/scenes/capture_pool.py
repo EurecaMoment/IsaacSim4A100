@@ -56,12 +56,20 @@ class CapturePool:
         self.min_threads = (
             (self.thread_budget - self.peak_threads) // (self.workers - 1) if self.workers > 1 else self.threads
         )
+        self.batch_peak_threads = self.peak_threads
+        if os.getenv("A100SIM_RENDER_VARIANT") == "llvm_ad_rgb" and "A100SIM_CAPTURE_BURST_THREADS" not in os.environ:
+            reserve = (self.workers - 1) * min(self.threads, 2)
+            idle_batch = min(96, self.thread_budget * 3 // 4, self.thread_budget - reserve)
+            self.batch_peak_threads = max(self.peak_threads, idle_batch)
+        self.batch_min_threads = (
+            (self.thread_budget - self.batch_peak_threads) // (self.workers - 1) if self.workers > 1 else self.threads
+        )
         self.allocations = {}
         self.executor = ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix="capture-supervisor")
         self.pending = set()
         self.running = set()
 
-    def allocate(self, job_id):
+    def allocate(self, job_id, camera_count=0):
         """Assign a fixed Dr.Jit pool for this snapshot, under the queue lock."""
         free = self.thread_budget - sum(self.allocations.values())
         unused_slots = self.workers - len(self.allocations) - 1
@@ -69,7 +77,11 @@ class CapturePool:
         # divide the free threads across its unstarted captures.
         waiting = min(unused_slots + 1, len(self.pending) + 1)
         share = free // waiting
-        threads = min(self.peak_threads, share, free - unused_slots * self.min_threads)
+        if camera_count >= 16 and not self.allocations and not self.pending and self.state.jobs.empty():
+            threads = self.batch_peak_threads
+        else:
+            reserve = min(self.min_threads, free // (unused_slots + 1))
+            threads = min(self.peak_threads, share, free - unused_slots * reserve)
         self.allocations[job_id] = threads
         return threads
 
@@ -98,18 +110,20 @@ class CapturePool:
                 persist(metadata_path, metadata)
             with state.lock:
                 self.pending.add(job_id)
-            self.executor.submit(self.run, job_id, snapshot, temporary_snapshot)
+            cameras = payload.get("camera_views", payload.get("cameras"))
+            camera_count = len(cameras) if isinstance(cameras, list) else 0
+            self.executor.submit(self.run, job_id, snapshot, temporary_snapshot, camera_count)
         except Exception as exc:
             self.finish(job_id, temporary_snapshot, None, exc)
 
-    def run(self, job_id, snapshot, temporary_snapshot):
+    def run(self, job_id, snapshot, temporary_snapshot, camera_count):
         state = self.state
         result, error = None, None
         try:
             with state.lock:
                 self.pending.discard(job_id)
                 self.running.add(job_id)
-                threads = self.allocate(job_id)
+                threads = self.allocate(job_id, camera_count)
                 record = state.status(job_id)
                 now = time.time()
                 record.update(

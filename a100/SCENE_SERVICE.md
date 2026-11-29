@@ -16,12 +16,16 @@ worker listens on loopback port 18324. Set
 `A100SIM_SCENE_URL=http://127.0.0.1:18324` in the gateway environment and start
 `serve-grpc.sh`. Supervise both processes with the deployment's service manager.
 LLVM captures share a Dr.Jit thread budget of `capture_workers × capture_threads`.
-A single capture can use up to `A100SIM_CAPTURE_BURST_THREADS` (default 32). Each
-job keeps its assignment until it finishes. The pool divides free threads among
-waiting snapshots and reserves a minimum for every unoccupied worker slot.
-The health endpoint reports the budget, peak, guaranteed minimum, and current
-allocation. Each job receipt records its assigned `capture_threads`. With 16
-slots and 8 threads per slot, the budget is 128 and the late-arrival minimum is 6.
+An isolated capture with 16 or more cameras can use up to 96 threads on an idle LLVM
+pool. The extra allocation uses at most 75% of the total budget and reserves two
+threads per remaining slot when configured with at least two threads per slot.
+Other captures share the standard peak of 32.
+Set `A100SIM_CAPTURE_BURST_THREADS` to override the peak for both kinds of
+capture. Each job keeps its assignment until it finishes. The health endpoint
+reports both peaks and minimums, the budget, and the current allocation. Each
+job receipt records its assigned `capture_threads`. With 16 slots and 8 threads
+per slot, an isolated 16-camera job gets 96 of 128 threads, leaving at least two
+for each of the other 15 jobs. The normal 32-thread peak leaves at least six.
 
 The scene worker needs the same asset root and result directories as the gateway.
 

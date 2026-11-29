@@ -37,7 +37,8 @@ def run_capture(stage, metadata, values, directory):
                 frame["annotations"][key] = str(directory / frame["annotations"][key])
     return {
         "frames": frames,
-        **{key: rendered[key] for key in ("geometry_builds", "render_launches", "camera_parallelism") if key in rendered},
+        **{key: rendered[key] for key in ("geometry_builds", "render_launches", "camera_parallelism",
+                                           "setup_seconds", "render_seconds", "annotation_seconds") if key in rendered},
         "physics_tick": metadata["physics_tick"],
         "cpu_fallback": any(frame.get("cpu_fallback", False) for frame in frames),
     }
