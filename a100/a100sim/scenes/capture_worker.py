@@ -1,4 +1,4 @@
-"""Render a fixed USD snapshot in a fresh process without starting Kit or PhysX."""
+"""Render fixed USD snapshots outside Kit, retaining a CUDA scene across camera jobs."""
 
 from __future__ import annotations
 
@@ -6,15 +6,18 @@ import json
 import os
 import subprocess
 import sys
+import traceback
 from pathlib import Path
+from uuid import uuid4
 
 from a100sim.scenes.capture_cameras import capture_camera_views, validate_capture_state
 from a100sim.service_queue import integer, persist
 
 FRAME_EVENT = b"A100SIM_CAPTURE_VIEW_READY "
+JOB_DONE = b"A100SIM_CAPTURE_JOB_DONE"
 
 
-def run_capture(stage, metadata, values, directory, publish=False):
+def run_capture(stage, metadata, values, directory, publish=False, resident_cache=None):
     if set(values) - {"cameras", "camera_views", "size", "spp", "annotations"}:
         raise ValueError("Unsupported capture fields")
     size = integer(values.get("size", 768), "size", 64, 2048)
@@ -55,6 +58,7 @@ def run_capture(stage, metadata, values, directory, publish=False):
             annotations=values.get("annotations", True),
             cameras=cameras,
             individual_views=True,
+            resident_cache=resident_cache,
             on_view=on_view if publish and view_ids is not None and values.get("annotations", True) else None,
         )
     frames = [complete_frame(index, frame) for index, frame in enumerate(rendered["frames"])]
@@ -69,6 +73,10 @@ def run_capture(stage, metadata, values, directory, publish=False):
                 "setup_seconds",
                 "render_seconds",
                 "annotation_seconds",
+                "geometry_cache_hit",
+                "geometry_cache_id",
+                "render_groups",
+                "setup_timing",
             )
             if key in rendered
         },
@@ -120,22 +128,49 @@ def render_snapshot(snapshot, directory, threads, on_view=None):
     return result
 
 
-def main():
-    import traceback
+def execute_job(stage, directory, resident_cache=None):
+    metadata = json.loads((directory / "capture-session.json").read_text())
+    request = json.loads((directory / "request.json").read_text())
+    values = {k: v for k, v in request.items() if k not in ("session_id", "operation")}
+    return {
+        "session_id": metadata["session_id"],
+        **run_capture(stage, metadata, values, directory, True, resident_cache),
+    }
 
+
+def open_snapshot(snapshot, threads):
+    import drjit as dr
+    from pxr import Usd
+
+    dr.set_thread_count(int(threads))
+    stage = Usd.Stage.Open(str(snapshot))
+    if not stage:
+        raise ValueError("The retained stage could not be opened")
+    return stage
+
+
+def serve_snapshot(snapshot, threads):
+    stage = open_snapshot(snapshot, threads)
+    scene_id, cache = uuid4().hex, {}
+    for line in sys.stdin:
+        directory = Path(json.loads(line))
+        try:
+            result = execute_job(stage, directory, cache)
+            result.update(resident_scene_id=scene_id, resident_worker_pid=os.getpid())
+        except Exception as exc:
+            traceback.print_exc()
+            result = {"error": str(exc)}
+        persist(directory / "capture-result.json", result)
+        print("\n" + JOB_DONE.decode(), flush=True)
+    return 0
+
+
+def main():
+    if sys.argv[1] == "--resident":
+        return serve_snapshot(Path(sys.argv[2]), sys.argv[3])
     snapshot, directory = map(Path, sys.argv[1:3])
     try:
-        import drjit as dr
-        from pxr import Usd
-
-        dr.set_thread_count(int(sys.argv[3]))
-        metadata = json.loads((directory / "capture-session.json").read_text())
-        request = json.loads((directory / "request.json").read_text())
-        values = {k: v for k, v in request.items() if k not in ("session_id", "operation")}
-        stage = Usd.Stage.Open(str(snapshot))
-        if not stage:
-            raise ValueError("The retained stage could not be opened")
-        result = {"session_id": metadata["session_id"], **run_capture(stage, metadata, values, directory, publish=True)}
+        result = execute_job(open_snapshot(snapshot, sys.argv[3]), directory)
     except Exception as exc:
         traceback.print_exc()
         persist(directory / "capture-result.json", {"error": str(exc)})

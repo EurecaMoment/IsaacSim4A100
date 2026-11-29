@@ -169,6 +169,8 @@ def main() -> None:
         server.shutdown()
         if state.captures:
             state.captures.executor.shutdown(wait=True)
+            if state.captures.resident:
+                state.captures.resident.close()
         sessions.close()
 
 

@@ -12,6 +12,7 @@ from pathlib import Path
 
 from a100sim.scenes.capture_cameras import validate_capture_state
 from a100sim.scenes.capture_worker import render_snapshot
+from a100sim.scenes.resident_capture import ResidentCapture
 from a100sim.service_queue import persist
 
 
@@ -66,6 +67,7 @@ class CapturePool:
         )
         self.allocations = {}
         self.executor = ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix="capture-supervisor")
+        self.resident = ResidentCapture() if os.getenv("A100SIM_RENDER_VARIANT") == "cuda_ad_rgb" else None
         self.pending = set()
         self.running = set()
 
@@ -132,6 +134,13 @@ class CapturePool:
                 )
                 persist(state.output / job_id / "job.json", record)
             directory = state.output / job_id
+            render = render_snapshot
+            if self.resident is not None:
+                if temporary_snapshot is None:
+                    render = self.resident.render
+                else:
+                    # Leave VRAM available for the separate mutable snapshot worker.
+                    self.resident.close()
             if progressive:
 
                 def publish(event):
@@ -145,9 +154,9 @@ class CapturePool:
                         persist(directory / "job.json", record)
                         state.changed.notify_all()
 
-                result = render_snapshot(snapshot, directory, threads, publish)
+                result = render(snapshot, directory, threads, publish)
             else:
-                result = render_snapshot(snapshot, directory, threads)
+                result = render(snapshot, directory, threads)
         except Exception as exc:
             error = exc
         finally:
