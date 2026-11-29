@@ -93,17 +93,23 @@ class RetainedCameraBatchTests(unittest.TestCase):
             return reader
 
         rep.AnnotatorRegistry.get_annotator.side_effect = annotator
+        rep.orchestrator.get_sim_times_to_write.side_effect = [[], [(0, 1)]]
 
         def frozen_step(**kwargs):
-            self.assertEqual(len(set(products)), 8)
+            self.assertEqual(len(set(products)), 1 if kwargs["rt_subframes"] == 1 else 8)
             rendered.extend(products)
-            self.assertEqual(kwargs, {"rt_subframes": 256, "delta_time": 0.0, "pause_timeline": True})
+            self.assertIn(kwargs["rt_subframes"], (1, 256))
+            self.assertEqual(kwargs, {"rt_subframes": kwargs["rt_subframes"], "delta_time": 0.0, "pause_timeline": True})
             complete = MagicMock()
             complete.done.return_value = True
             return complete
 
         rep.orchestrator.step_async.side_effect = frozen_step
-        modules = {"omni": omni, "omni.replicator": omni.replicator, "omni.replicator.core": rep,
+        carb = MagicMock()
+        carb.settings.get_settings.return_value.get.return_value = False
+        omni.graph.core.get_node_by_path.return_value = None
+        modules = {"carb": carb, "omni": omni, "omni.graph": omni.graph, "omni.graph.core": omni.graph.core,
+                   "omni.replicator": omni.replicator, "omni.replicator.core": rep,
                    "omni.timeline": omni.timeline, "isaacsim.core.experimental.utils.semantics": semantics}
         queue = MagicMock()
         queue._shutdown_frame_render.side_effect = lambda ctx: products.clear()
@@ -111,7 +117,9 @@ class RetainedCameraBatchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, RTX4090_RETAINED_PRODUCT_LIMIT="8", RTX4090_RETAINED_TILED="0"), patch.dict(sys.modules, modules), patch(
                 "server.retained_sessions.asyncio.ensure_future", side_effect=lambda future: future):
             result = RetainedSessions(Path(tmp), queue).scene_capture(stage, metadata, values, Path(tmp))
-            self.assertEqual(rep.orchestrator.step_async.call_count, 2)
+            self.assertEqual([call.kwargs["rt_subframes"] for call in rep.orchestrator.step_async.call_args_list],
+                             [1, 256, 256])
+            self.assertEqual([g["initialized_capture_gate"] for g in result["render_groups"]], [True, False])
             self.assertEqual(len(set(rendered)), 16)
             self.assertEqual(result["render_launches"], 2)
             self.assertEqual(result["camera_parallelism"], 8)
@@ -125,7 +133,7 @@ class RetainedCameraBatchTests(unittest.TestCase):
                 self.assertTrue(Path(frame["image"]).is_file())
             self.assertEqual([g["first_view"] for g in result["render_groups"]], [0, 8])
             self.assertEqual(result["physics_tick"], 180)
-            self.assertEqual(queue._shutdown_frame_render.call_count, 2)
+            self.assertEqual(queue._shutdown_frame_render.call_count, 3)
             self.assertEqual([frame["view_id"] for frame in result["frames"]], [v["id"] for v in views])
             for view, frame in zip(views, result["frames"]):
                 np.testing.assert_allclose(np.asarray(frame["camera_world"])[:3, 3], view["position"], atol=1e-6)

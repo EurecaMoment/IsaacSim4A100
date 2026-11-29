@@ -161,6 +161,57 @@ def tiled_render_product(rep, cameras, size):
     return product
 
 
+def attach_capture_annotators(rep, products, product, names, device):
+    annotators = {}
+    products.append({"product": product, "annotators": annotators})
+    for key, name in names.items():
+        params = {"init_params": {"colorize": False}} if key in ("instance", "semantic") else {}
+        if key in ("rgb", "depth", "range", "normals"):
+            params["device"] = device
+        annotator = rep.AnnotatorRegistry.get_annotator(name, **params)
+        annotators[key] = annotator
+        annotator.attach([product])
+
+
+def initialize_capture_gate(rep, queue, camera, names, device, subframes):
+    # The dispatch graph must exist when the production annotators are attached.
+    # Bootstrap its first stopped-timeline capture on a disposable product, without
+    # advancing physics or publishing any images from this initialization.
+    if subframes <= 1 or rep.orchestrator.get_sim_times_to_write():
+        return False
+    products = []
+    try:
+        product = rep.create.render_product(camera, (64, 64))
+        attach_capture_annotators(rep, products, product, names, device)
+        step = asyncio.ensure_future(rep.orchestrator.step_async(rt_subframes=1, delta_time=0.0, pause_timeline=True))
+        deadline = time.monotonic() + float(os.environ.get("RTX4090_FRAME_TIMEOUT_SECONDS", "600"))
+        while not step.done():
+            queue.app.update()
+            if not step.done() and time.monotonic() > deadline:
+                step.cancel()
+                raise TimeoutError("Retained RTX capture initialization timed out")
+        step.result()
+    finally:
+        queue._shutdown_frame_render({"products": products})
+        queue.app.update()
+    return True
+
+
+def capture_loop_settings():
+    import carb
+    import omni.graph.core as og
+
+    settings = carb.settings.get_settings()
+    keys = ["/app/vsync", "/rtx/ecoMode/enabled", "/rtx/hydra/supportMultiTickRate",
+            "/omni/replicator/captureOnPlay"]
+    for loop in ("main", "present", "rendering_0"):
+        keys.extend(f"/app/runLoops/{loop}/{key}" for key in ("rateLimitEnabled", "rateLimitFrequency"))
+    result = {key: settings.get(key) for key in keys}
+    gate = og.get_node_by_path("/Render/PostProcess/SDGPipeline/DispatchSync")
+    result["dispatch_sync_enabled"] = gate.get_attribute("inputs:enabled").get() if gate else None
+    return result
+
+
 class RetainedSessions(Sessions):
     def __init__(self, root, queue):
         super().__init__(root)
@@ -296,20 +347,14 @@ class RetainedSessions(Sessions):
         print(f"RTX_RETAINED_GROUP first={start} count={len(views)} tiled={tiled} subframes={subframes} phase=attach", flush=True)
         try:
             cameras = [view["camera"] for view in views]
+            primed = initialize_capture_gate(rep, self.queue, cameras[0], names, aov_device, subframes)
+            initialized = time.monotonic()
             for camera in ([cameras] if tiled else cameras):
                 if tiled:
                     product = tiled_render_product(rep, camera, size)
                 else:
                     product = rep.create.render_product(camera, (size, size))
-                annotators = {}
-                products.append({"product": product, "annotators": annotators})
-                for key, name in names.items():
-                    params = {"init_params": {"colorize": False}} if key in ("instance", "semantic") else {}
-                    if key in ("rgb", "depth", "range", "normals"):
-                        params["device"] = aov_device
-                    annotator = rep.AnnotatorRegistry.get_annotator(name, **params)
-                    annotators[key] = annotator
-                    annotator.attach([product])
+                attach_capture_annotators(rep, products, product, names, aov_device)
             attached = time.monotonic()
             print(f"RTX_RETAINED_GROUP first={start} phase=warmup", flush=True)
             for _ in range(warmup_frames):
@@ -349,6 +394,7 @@ class RetainedSessions(Sessions):
                     raise TimeoutError("Retained RTX frame timed out")
             step.result()
             rendered = time.monotonic()
+            loop_settings = capture_loop_settings()
             computes = {key: end - graph_counts[key] for key, node in nodes.items()
                         if type(end := node.get_compute_count()) is int and type(graph_counts[key]) is int}
             frames = []
@@ -364,8 +410,10 @@ class RetainedSessions(Sessions):
                 self.queue.app.update()
         timing = {"first_view": start, "views": len(views), "render_products": len(products), "tiled": tiled,
                   "aov_device": aov_device, "render_start_unix": render_start_unix,
+                  "initialized_capture_gate": primed, "capture_gate_seconds": initialized - started,
+                  "kit_capture_settings": loop_settings,
                   "observed_subframes": segments, "after_last_sample_seconds": rendered - mark,
-                  "annotator_compute_counts": computes, "warmup_frames": warmup_frames, "attach_seconds": attached - started,
+                  "annotator_compute_counts": computes, "warmup_frames": warmup_frames, "attach_seconds": attached - initialized,
                   "warmup_seconds": warmed - attached, "render_seconds": rendered - warmed,
                   "write_seconds": written - rendered, "teardown_seconds": time.monotonic() - written}
         print(f"RTX_RETAINED_GROUP {timing}", flush=True)
