@@ -140,7 +140,6 @@ class RetainedSessions(Sessions):
             return self._render_views(stage, metadata, values, directory, views)
 
     def _render_views(self, stage, metadata, values, directory, views):
-        import omni.replicator.core as rep
         import omni.timeline
         from isaacsim.core.experimental.utils.semantics import add_labels
 
@@ -156,11 +155,32 @@ class RetainedSessions(Sessions):
                 label = prim.GetAttribute("a100sim:semanticLabel")
                 if label and label.Get():
                     add_labels(prim, labels=[str(label.Get())])
-        products = []
         names = {"rgb": "rgb"}
         if annotations:
             names.update(depth="distance_to_image_plane", range="distance_to_camera", normals="normals",
                          instance="instance_id_segmentation", semantic="semantic_segmentation")
+        # Every group observes the same paused stage and camera overlay. Limit simultaneous
+        # Hydra render products on the 24 GiB 4090 independently of the requested view count.
+        limit = integer(os.environ.get("RTX4090_RETAINED_PRODUCT_LIMIT", "8"), "retained product limit", 1, 32)
+        groups = []
+        frames = []
+        for start in range(0, len(views), limit):
+            group = views[start:start + limit]
+            self.queue._progress(phase="rendering", frames_done=start, frames_total=len(views))
+            results, timing = self._render_group(group, start, directory, size, subframes, names)
+            frames.extend(results)
+            groups.append(timing)
+            self.queue._progress(phase="rendering", frames_done=len(frames), frames_total=len(views))
+        return {"frames": frames, "physics_tick": metadata["physics_tick"], "cpu_fallback": False,
+                "native_rtx": True, "replicator": True, "render_groups": groups,
+                "render_launches": len(groups), "camera_parallelism": min(limit, len(views))}
+
+    def _render_group(self, views, start, directory, size, subframes, names):
+        import omni.replicator.core as rep
+
+        products = []
+        started = time.monotonic()
+        print(f"RTX_RETAINED_GROUP first={start} count={len(views)} subframes={subframes} phase=attach", flush=True)
         try:
             for view in views:
                 product = rep.create.render_product(view["camera"], (size, size))
@@ -171,8 +191,12 @@ class RetainedSessions(Sessions):
                     annotator = rep.AnnotatorRegistry.get_annotator(name, **params)
                     annotators[key] = annotator
                     annotator.attach([product])
+            attached = time.monotonic()
+            print(f"RTX_RETAINED_GROUP first={start} phase=warmup", flush=True)
             for _ in range(24):
                 self.queue.app.update()
+            warmed = time.monotonic()
+            print(f"RTX_RETAINED_GROUP first={start} phase=render", flush=True)
             step = asyncio.ensure_future(rep.orchestrator.step_async(
                 rt_subframes=subframes, delta_time=0.0, pause_timeline=True))
             deadline = time.monotonic() + float(os.environ.get("RTX4090_FRAME_TIMEOUT_SECONDS", "600"))
@@ -182,15 +206,20 @@ class RetainedSessions(Sessions):
                     step.cancel()
                     raise TimeoutError("Retained RTX frame timed out")
             step.result()
+            rendered = time.monotonic()
             frames = []
             with frame_writer(len(views)) as submit:
-                for index, (view, product) in enumerate(zip(views, products)):
+                for index, (view, product) in enumerate(zip(views, products), start):
                     target = directory / f"view_{index:02d}"
                     target.mkdir()
                     frames.append(capture_view(product["annotators"], target, size,
                                                {**view, "rt_subframes": subframes}, submit))
-            return {"frames": frames, "physics_tick": metadata["physics_tick"], "cpu_fallback": False,
-                    "native_rtx": True, "replicator": True}
+            written = time.monotonic()
         finally:
             self.queue._shutdown_frame_render({"products": products})
+        timing = {"first_view": start, "views": len(views), "attach_seconds": attached - started,
+                  "warmup_seconds": warmed - attached, "render_seconds": rendered - warmed,
+                  "write_seconds": written - rendered, "teardown_seconds": time.monotonic() - written}
+        print(f"RTX_RETAINED_GROUP {timing}", flush=True)
+        return frames, timing
 

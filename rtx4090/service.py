@@ -29,6 +29,7 @@ def create_app() -> Any:
     return SimulationApp(
         {
             "headless": True,
+            "disable_viewport_updates": True,
             "active_gpu": gpu,
             "physics_gpu": gpu,
             "multi_gpu": False,

@@ -1,5 +1,6 @@
 import json
 import math
+import os
 import sys
 import tempfile
 import unittest
@@ -16,7 +17,7 @@ sys.path.insert(0, str(root.parent / "a100"))
 
 
 class RetainedCameraBatchTests(unittest.TestCase):
-    def test_one_frozen_step_for_sixteen_registered_products_and_full_evidence(self):
+    def test_sixteen_fresh_views_use_bounded_groups_on_one_frozen_stage(self):
         try:
             from pxr import Sdf, Usd, UsdGeom
         except ImportError:
@@ -40,6 +41,7 @@ class RetainedCameraBatchTests(unittest.TestCase):
         semantics.add_labels.side_effect = lambda prim, labels: prim.CreateAttribute(
             "testLabel", Sdf.ValueTypeNames.String).Set(labels[0])
         products = []
+        rendered = []
 
         def product(path, resolution):
             self.assertTrue(stage.GetPrimAtPath(path))
@@ -66,7 +68,8 @@ class RetainedCameraBatchTests(unittest.TestCase):
         rep.AnnotatorRegistry.get_annotator.side_effect = annotator
 
         def frozen_step(**kwargs):
-            self.assertEqual(len(set(products)), 16)
+            self.assertEqual(len(set(products)), 8)
+            rendered.extend(products)
             self.assertEqual(kwargs, {"rt_subframes": 256, "delta_time": 0.0, "pause_timeline": True})
             complete = MagicMock()
             complete.done.return_value = True
@@ -76,12 +79,17 @@ class RetainedCameraBatchTests(unittest.TestCase):
         modules = {"omni": omni, "omni.replicator": omni.replicator, "omni.replicator.core": rep,
                    "omni.timeline": omni.timeline, "isaacsim.core.experimental.utils.semantics": semantics}
         queue = MagicMock()
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, modules), patch(
+        queue._shutdown_frame_render.side_effect = lambda ctx: products.clear()
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, RTX4090_RETAINED_PRODUCT_LIMIT="8"), patch.dict(sys.modules, modules), patch(
                 "server.retained_sessions.asyncio.ensure_future", side_effect=lambda future: future):
             result = RetainedSessions(Path(tmp), queue).scene_capture(stage, metadata, values, Path(tmp))
-            rep.orchestrator.step_async.assert_called_once()
+            self.assertEqual(rep.orchestrator.step_async.call_count, 2)
+            self.assertEqual(len(set(rendered)), 16)
+            self.assertEqual(result["render_launches"], 2)
+            self.assertEqual(result["camera_parallelism"], 8)
+            self.assertEqual([g["first_view"] for g in result["render_groups"]], [0, 8])
             self.assertEqual(result["physics_tick"], 180)
-            queue._shutdown_frame_render.assert_called_once()
+            self.assertEqual(queue._shutdown_frame_render.call_count, 2)
             self.assertEqual([frame["view_id"] for frame in result["frames"]], [v["id"] for v in views])
             for view, frame in zip(views, result["frames"]):
                 np.testing.assert_allclose(np.asarray(frame["camera_world"])[:3, 3], view["position"], atol=1e-6)
