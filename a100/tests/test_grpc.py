@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import os
@@ -11,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+import zipfile
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -40,6 +42,25 @@ from rtx4090_grpc.server.rpc import simulation_pb2 as shared
 from rtx4090_grpc.server.rpc import simulation_pb2_grpc
 
 SERVICE = "isaacsim_rpc.v1.SimulationService"
+
+
+def write_capture_view(directory, index):
+    """Write distinct one-pixel PNGs, uint8 NumPy masks and JSON labels using the gateway's dependencies."""
+    directory.mkdir(parents=True, exist_ok=True)
+    name = ("front", "back")[index]
+    image = directory / f"view_{index}.png"
+    arrays = directory / f"view_{index}-annotations.npz"
+    labels = directory / f"view_{index}-labels.json"
+    image.write_bytes(base64.b64decode((
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGMQAAAAEgARpVbHTgAAAABJRU5ErkJggg==",
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGM4AAAAwgDBUl5XUQAAAABJRU5ErkJggg==",
+    )[index]))
+    with zipfile.ZipFile(arrays, "w") as archive:
+        header = b"{'descr': '|u1', 'fortran_order': False, 'shape': (1, 1), }".ljust(117) + b"\n"
+        archive.writestr("instance_id.npy", b"\x93NUMPY\x01\x00v\x00" + header + bytes([index]))
+    labels.write_text(json.dumps({"view_id": name}), encoding="utf-8")
+    return {"view_id": name, "camera_world": [[1]], "fov_degrees": 45, "image": str(image),
+            "annotations": {"arrays": str(arrays), "labels": str(labels)}}
 
 
 class ControlledBackend:
@@ -166,7 +187,7 @@ class GrpcContractTests(unittest.IsolatedAsyncioTestCase):
             await self.client.DownloadArtifact(download, **args).read()
         self.assertEqual(gone.exception.code(), grpc.StatusCode.NOT_FOUND)
 
-    async def test_running_scene_views_cross_http_and_grpc_before_the_last_writer_finishes(self):
+    async def test_out_of_order_scene_views_cross_http_and_grpc_before_the_first_camera_finishes(self):
         from a100sim.rpc.scenes import SceneBackend
         from a100sim.service_queue import persist
 
@@ -174,25 +195,20 @@ class GrpcContractTests(unittest.IsolatedAsyncioTestCase):
         worker.ready = True
         http = start_http(worker, "127.0.0.1", 0, "/scene")
         release_writer = threading.Event()
+        source_frames = {}
         session = "c" * 32
         def render(payload, directory):
             result = {"session_id": session, "physics_tick": 180, "frames": []}
-            for index, name in enumerate(("front", "back")):
-                image = directory / f"view_{index}.png"
-                image.write_bytes(name.encode())
-                if index == 1 and not release_writer.wait(10):
-                    raise TimeoutError("Test did not read the first view")
-                arrays = directory / f"view_{index}-annotations.npz"
-                labels = directory / f"view_{index}-labels.json"
-                arrays.write_bytes(b"completed arrays")
-                labels.write_bytes(b"{}")
-                result["frames"].append({"view_id": name, "camera_world": [[1]], "fov_degrees": 45,
-                                         "image": str(image), "annotations": {"arrays": str(arrays), "labels": str(labels)}})
+            for index in (1, 0):
+                if index == 0 and not release_writer.wait(10):
+                    raise TimeoutError("Client did not download view_1 while view_0 was pending")
+                source_frames[index] = write_capture_view(directory, index)
+                result["frames"].append(source_frames[index])
                 with worker.changed:
                     record = worker.status(directory.name)
                     persist(directory / "job.json", {**record, "ready_capture": result})
                     worker.changed.notify_all()
-            return {"result": result}
+            return {"result": {**result, "frames": [source_frames[0], source_frames[1]]}}
         worker.process = render
         thread = threading.Thread(target=lambda: worker.run_one(worker.jobs.get(timeout=5)))
         thread.start()
@@ -213,9 +229,17 @@ class GrpcContractTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(early.native_job.state, native.RUNNING)
             self.assertEqual(len(early.artifacts), 3)
             frame = early.native_job.result["frames"][0]
-            self.assertEqual(frame["view_id"], "front")
-            download = shared.DownloadArtifactRequest(job_id=handle.id, artifact_id=frame["image"].removeprefix("artifact://"))
-            self.assertEqual(b"".join([c.data async for c in self.client.DownloadArtifact(download, **options)]), b"front")
+            self.assertEqual(frame["view_id"], "back")
+            self.assertFalse(Path(source_frames[1]["image"]).with_name("view_0.png").exists())
+            early_manifest = {item.artifact_id: item for item in early.artifacts}
+            async def download_view_one():
+                for artifact in early_manifest.values():
+                    source = Path(source_frames[1]["image"]).with_name(Path(artifact.relative_path).name)
+                    self.assertTrue(source.name.startswith("view_1"))
+                    request = shared.DownloadArtifactRequest(job_id=handle.id, artifact_id=artifact.artifact_id)
+                    self.assertEqual(b"".join([c.data async for c in self.client.DownloadArtifact(request, **options)]),
+                                     source.read_bytes())
+            await download_view_one()
             with self.assertRaises(grpc.aio.AioRpcError) as too_early:
                 await self.client.AckJob(shared.AckJobRequest(job_id=handle.id), **options)
             self.assertEqual(too_early.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
@@ -227,7 +251,12 @@ class GrpcContractTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(final.native_job.state, native.SUCCEEDED, str(final.native_job.failure))
             self.assertEqual(len(final.artifacts), 6)
             self.assertEqual(final.frames_done, 2)
-            self.assertEqual(frame, final.native_job.result["frames"][0])
+            final_frames = final.native_job.result["frames"]
+            self.assertEqual([item["view_id"] for item in final_frames], ["front", "back"])
+            self.assertEqual(frame, final_frames[1])
+            final_manifest = {item.artifact_id: item for item in final.artifacts}
+            self.assertEqual(early_manifest, {key: final_manifest[key] for key in early_manifest})
+            await download_view_one()
             self.assertEqual((await self.client.AckJob(shared.AckJobRequest(job_id=handle.id), **options)).released, True)
         finally:
             release_writer.set()
@@ -235,6 +264,36 @@ class GrpcContractTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.to_thread(thread.join, 5)
             await asyncio.to_thread(http.shutdown)
             http.server_close()
+
+    async def test_capture_rejects_duplicate_views_misplaced_files_and_changed_final_frames(self):
+        from a100sim.rpc.backend import simulation_progress
+
+        session = "c" * 32
+        for fault in ("duplicate", "misplaced", "changed_final"):
+            with self.subTest(fault=fault):
+                async def invalid_capture(task, directory):
+                    owner = self.root / "results" / directory.name
+                    front, back = [write_capture_view(owner, i) for i in range(2)]
+                    base = {"session_id": session, "physics_tick": 180}
+                    publish = simulation_progress.get()
+                    await publish({"worker_id": owner.name, "ready_capture": {**base, "frames": [back]}})
+                    next_frame = {"duplicate": back, "misplaced": {**front, "annotations": back["annotations"]},
+                                  "changed_final": front}[fault]
+                    await publish({"worker_id": owner.name, "ready_capture": {**base, "frames": [back, next_frame]}})
+                    final_back = {**back, "fov_degrees": 30} if fault == "changed_final" else back
+                    return {**base, "frames": [front, final_back]}, {}
+                self.backend.execute = invalid_capture
+                args = {"session_id": session, "camera_views": [{"id": "front"}, {"id": "back"}]}
+                with self.assertLogs("a100sim.rpc.jobs", "ERROR") as logged:
+                    handle = await self.submit(f"invalid-{fault}", extension=native.ExtensionRequest(
+                        operation="scene.capture", arguments=args))
+                    final = await self.finish(handle)
+                self.assertEqual(final.native_job.state, native.FAILED)
+                self.assertEqual(final.native_job.failure.code, "INVALID_ARGUMENT")
+                self.assertEqual(final.frames_done, 2 if fault == "changed_final" else 1)
+                cause = {"duplicate": "Invalid capture view", "misplaced": "misplaced capture artifact",
+                         "changed_final": "Final capture disagrees"}[fault]
+                self.assertIn(cause, "\n".join(logged.output))
 
     async def test_authentication_covers_unary_and_streaming_methods(self) -> None:
         with self.assertRaises(grpc.aio.AioRpcError) as failure:
