@@ -135,7 +135,7 @@ def render_settings():
     options = {"product_limit": os.environ.get("RTX4090_RETAINED_PRODUCT_LIMIT", "8"),
                "warmup_frames": os.environ.get("RTX4090_RETAINED_WARMUP_FRAMES", "2"),
                "tiled": os.environ.get("RTX4090_RETAINED_TILED", "1") == "1",
-               "aov_device": "cuda", "defer_geometry": False}
+               "aov_device": "cuda", "defer_geometry": True}
     path = os.environ.get("RTX4090_RETAINED_RENDER_SETTINGS")
     if path:
         overrides = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -365,7 +365,10 @@ class RetainedSessions(Sessions):
         tiled = len(views) > 1 and settings["tiled"] and callable(getattr(rep.create, "render_product_tiled", None))
         warmup_frames = settings["warmup_frames"]
         aov_device = f"cuda:{self.queue.gpu}" if settings["aov_device"] == "cuda" else "cpu"
-        geometry = {key: name for key, name in names.items() if key != "rgb"} if settings["defer_geometry"] else {}
+        # Capture geometry once on the frozen pose after saving the full RGB exposure.
+        # Single-subframe captures can acquire all requested channels in their existing step.
+        geometry = ({key: name for key, name in names.items() if key != "rgb"}
+                    if settings["defer_geometry"] and subframes > 1 else {})
         started = time.monotonic()
         print(f"RTX_RETAINED_GROUP first={start} count={len(views)} tiled={tiled} subframes={subframes} phase=attach", flush=True)
         try:
