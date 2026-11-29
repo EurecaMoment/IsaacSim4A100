@@ -16,7 +16,7 @@ OPERATIONS: dict[str, str] = {
     "physics.step": "Advance and retain one scene using CUDA PhysX",
     "world.observe": "Read measured CUDA body velocities from the last physics step",
     "scene.inspect": "Read paged USD hierarchy, world transforms and collider attributes",
-    "scene.capture": "Render up to 32 authored cameras from the same retained physical state",
+    "scene.capture": "Render up to 32 authored cameras or new camera views of a closed, settled snapshot",
     "scene.export": "Export the retained flattened USD and optional dependency package",
     "scene.close": "Close the session while preserving its immutable artifacts",
 }
@@ -185,11 +185,30 @@ PARAMETER_SCHEMAS: dict[str, dict[str, Any]] = {
                 "maxItems": 32,
                 "description": "Authored cameras in this scene. Run physics.step after the last scene mutation.",
             },
+            "camera_views": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 32,
+                "description": (
+                    "Fresh job-local cameras for a settled session closed with delete=false. Supply distinct IDs. "
+                    "Frames retain the request order and return view_id, the temporary camera path, and camera_world."
+                ),
+                "items": _object(
+                    {
+                        "id": {"type": "string", "minLength": 1},
+                        "position": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+                        "target": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+                        "focal_length_mm": {"type": "number", "exclusiveMinimum": 0, "default": 24},
+                        "horizontal_aperture_mm": {"type": "number", "exclusiveMinimum": 0, "default": 36},
+                    },
+                    ["id", "position", "target"],
+                ),
+            },
             "size": {"type": "integer", "minimum": 64, "maximum": 2048, "default": 768},
             "spp": {"type": "integer", "minimum": 1, "maximum": 1024, "default": 32},
             "annotations": {"type": "boolean", "default": True},
         },
-        ["session_id", "cameras"],
+        ["session_id"],
     ),
     "scene.export": _object(
         {
@@ -211,3 +230,5 @@ PARAMETER_SCHEMAS: dict[str, dict[str, Any]] = {
         ["session_id"],
     ),
 }
+
+PARAMETER_SCHEMAS["scene.capture"]["oneOf"] = [{"required": ["cameras"]}, {"required": ["camera_views"]}]

@@ -10,6 +10,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from a100sim.scenes.capture_cameras import validate_capture_state
 from a100sim.scenes.capture_worker import render_snapshot
 from a100sim.service_queue import persist
 
@@ -75,32 +76,33 @@ class CapturePool:
     def dispatch(self, job_id, payload):
         state = self.state
         directory = state.output / job_id
-        snapshot = None
+        temporary_snapshot = None
         try:
             identity = payload.get("session_id")
             if not isinstance(identity, str) or not re.fullmatch(r"[a-f0-9]{32}", identity):
                 raise ValueError("A retained session_id is required")
             home = state.sessions.root / identity
-            snapshot = home / f".capture-{job_id}.usdc"
+            frozen = "camera_views" in payload
+            if not frozen:
+                temporary_snapshot = home / f".capture-{job_id}.usdc"
+            snapshot = temporary_snapshot or home / "stage.usdc"
             metadata_path = directory / "capture-session.json"
-            if not (snapshot.is_file() and metadata_path.is_file()):
+            if frozen or not (snapshot.is_file() and metadata_path.is_file()):
                 metadata = json.loads((home / "session.json").read_text())
-                if metadata["state"] != "open":
-                    raise ValueError("The retained scene session is closed")
-                if metadata["observation"] is None:
-                    raise ValueError("Settle the scene before capture")
+                validate_capture_state(metadata, payload)
                 # Only the Kit owner writes stages. Copy between mutations since
                 # USD can overwrite an inode. Preserve the asset resolver anchor.
                 # On an explicitly resumed job the existing pair pins its revision.
-                shutil.copyfile(home / "stage.usdc", snapshot)
+                if temporary_snapshot is not None:
+                    shutil.copyfile(home / "stage.usdc", temporary_snapshot)
                 persist(metadata_path, metadata)
             with state.lock:
                 self.pending.add(job_id)
-            self.executor.submit(self.run, job_id, snapshot)
+            self.executor.submit(self.run, job_id, snapshot, temporary_snapshot)
         except Exception as exc:
-            self.finish(job_id, snapshot, None, exc)
+            self.finish(job_id, temporary_snapshot, None, exc)
 
-    def run(self, job_id, snapshot):
+    def run(self, job_id, snapshot, temporary_snapshot):
         state = self.state
         result, error = None, None
         try:
@@ -118,7 +120,7 @@ class CapturePool:
         except Exception as exc:
             error = exc
         finally:
-            self.finish(job_id, snapshot, result, error)
+            self.finish(job_id, temporary_snapshot, result, error)
 
     def finish(self, job_id, snapshot, result, error):
         state = self.state

@@ -8,46 +8,36 @@ import subprocess
 import sys
 from pathlib import Path
 
+from a100sim.scenes.capture_cameras import capture_camera_views, validate_capture_state
 from a100sim.service_queue import integer, persist
 
 
 def run_capture(stage, metadata, values, directory):
-    from a100sim.scenes.physics_state import validate_retained_poses
-    from a100sim.usd_renderer import render_stage
-    from pxr import Sdf
-
-    if set(values) - {"cameras", "size", "spp", "annotations"}:
+    if set(values) - {"cameras", "camera_views", "size", "spp", "annotations"}:
         raise ValueError("Unsupported capture fields")
-    cameras = values.get("cameras")
-    if not isinstance(cameras, list) or not 1 <= len(cameras) <= 32:
-        raise ValueError("Capture requires 1 to 32 authored cameras")
-    for camera in cameras:
-        path = Sdf.Path(camera)
-        if not path.IsAbsolutePath() or not path.IsPrimPath() or str(path) == "/":
-            raise ValueError("A nonroot absolute USD prim path is required")
     size = integer(values.get("size", 768), "size", 64, 2048)
     spp = integer(values.get("spp", 32), "spp", 1, 1024)
-    if metadata["observation"] is None:
-        raise ValueError("Settle the scene before capture")
+    validate_capture_state(metadata, values)
+    from a100sim.scenes.physics_state import validate_retained_poses
+    from a100sim.usd_renderer import render_stage
+
     validate_retained_poses(stage, metadata["observation"]["bodies"])
-    frames = render_stage(
-        stage,
-        cameras[0],
-        "mesh",
-        directory,
-        size=size,
-        spp=spp,
-        annotations=values.get("annotations", True),
-        cameras=cameras,
-        individual_views=True,
-    )["frames"]
-    for frame in frames:
+    with capture_camera_views(stage, values) as (cameras, view_ids):
+        rendered = render_stage(
+            stage, cameras[0], "mesh", directory, size=size, spp=spp,
+            annotations=values.get("annotations", True), cameras=cameras, individual_views=True,
+        )
+    frames = rendered["frames"]
+    for index, frame in enumerate(frames):
+        if view_ids is not None:
+            frame["view_id"] = view_ids[index]
         frame["image"] = str(directory / frame["image"])
         for key in ("arrays", "labels"):
             if key in frame.get("annotations", {}):
                 frame["annotations"][key] = str(directory / frame["annotations"][key])
     return {
         "frames": frames,
+        **{key: rendered[key] for key in ("geometry_builds", "render_launches", "camera_parallelism") if key in rendered},
         "physics_tick": metadata["physics_tick"],
         "cpu_fallback": any(frame.get("cpu_fallback", False) for frame in frames),
     }

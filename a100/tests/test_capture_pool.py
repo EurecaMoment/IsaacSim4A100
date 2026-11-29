@@ -128,3 +128,22 @@ class CapturePoolTests(unittest.TestCase):
         self.assertFalse(self.state.captures.allocations)
         self.assertFalse(list(self.home.glob(".capture-*")))
         self.assertEqual((self.home / "stage.usdc").read_text(), "1")
+
+    def test_frozen_view_jobs_read_the_same_immutable_stage(self):
+        metadata = json.loads((self.home / "session.json").read_text())
+        metadata["state"] = "closed"
+        persist(self.home / "session.json", metadata)
+        stage = self.home / "stage.usdc"
+        before = stage.stat().st_mtime_ns
+        with patch("a100sim.scenes.capture_pool.render_snapshot", side_effect=[{}, ValueError("failed")]) as render:
+            jobs = []
+            for view_id in ("front", "rear"):
+                views = [{"id": view_id, "position": [0, 1, 1], "target": [0, 0, 0]}]
+                job = self.state.submit({"operation": "scene.capture", "session_id": self.identity, "camera_views": views})
+                self.state.run_one(self.state.jobs.get())
+                self.state.jobs.join()
+                jobs.append(job["id"])
+        self.assertEqual([self.state.status(j)["state"] for j in jobs], ["succeeded", "failed"])
+        self.assertEqual([call.args[0] for call in render.call_args_list], [stage, stage])
+        self.assertEqual(stage.stat().st_mtime_ns, before)
+        self.assertEqual(set(p.name for p in self.home.iterdir()), {"session.json", "stage.usdc"})

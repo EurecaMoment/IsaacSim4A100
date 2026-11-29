@@ -287,7 +287,7 @@ def render_stage(stage, camera_path, mode, output, size=512, spp=64, seed=42, ga
             frame = write_view(path, matrix, angle, sensor, output / f"view_{index}.png",
                                setup_seconds if index == 0 else 0.0)
             frames.append(frame)
-        return {"frames": frames}
+        return {"frames": frames, "geometry_builds": 1, "render_launches": 1, "camera_parallelism": 1}
     if camera_specs is None:
         return write_view(camera_path, camera_world, fov, scene.sensors()[0], output, setup_seconds)
     tick = time.perf_counter()

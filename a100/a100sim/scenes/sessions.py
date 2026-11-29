@@ -11,6 +11,7 @@ from typing import Any
 
 import numpy as np
 from a100sim.app import Physics
+from a100sim.scenes.capture_cameras import validate_capture_state
 from a100sim.scenes.physics_state import snapshot_physics, validate_retained_poses
 from a100sim.service_queue import finite, integer, persist
 from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics, UsdShade, UsdUtils
@@ -32,6 +33,8 @@ class Sessions:
     def __init__(self, root: Path) -> None:
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
+        self._frozen_stage = None
+        self._frozen_session = None
 
     def execute(self, arguments: dict[str, Any], directory: Path) -> dict[str, Any]:
         """Load an independent retained stage, execute one action and save state."""
@@ -40,6 +43,9 @@ class Sessions:
         values = dict(arguments)
         operation = values.pop("operation")
         identity = values.pop("session_id", None)
+        frozen_capture = operation == "scene.capture" and "camera_views" in values
+        if not frozen_capture:
+            self._frozen_stage = self._frozen_session = None
         if operation == "asset.import" and identity is None:
             identity = uuid.uuid4().hex
             home = self.root / identity
@@ -56,18 +62,27 @@ class Sessions:
                 raise ValueError("A retained session_id is required")
             home = self.root / identity
             metadata = json.loads((home / "session.json").read_text())
-            if metadata["state"] != "open" and operation != "scene.close":
+            if operation == "scene.capture":
+                validate_capture_state(metadata, values)
+            elif metadata["state"] != "open" and operation != "scene.close":
                 raise ValueError("The retained scene session is closed")
             context = omni.usd.get_context()
-            if not context.open_stage(str(home / "stage.usdc")):
-                raise ValueError("The retained stage could not be opened")
-            stage = context.get_stage()
+            retained_path = home / "stage.usdc"
+            stage = context.get_stage() if frozen_capture and identity == self._frozen_session else None
+            if (stage is None or stage != self._frozen_stage
+                    or stage.GetRootLayer().realPath != str(retained_path.resolve())):
+                if not context.open_stage(str(retained_path)):
+                    raise ValueError("The retained stage could not be opened")
+                stage = context.get_stage()
+                if frozen_capture:
+                    self._frozen_session, self._frozen_stage = identity, stage
         handler = getattr(self, operation.replace(".", "_"))
         result = handler(stage, metadata, values, directory)
         # Flatten references so later operations never depend on a live source stage.
         if operation in {"asset.import", "scene.edit", "physics.step"}:
             stage.Flatten().Export(str(home / "stage.usdc"))
-        persist(home / "session.json", metadata)
+        if not frozen_capture:
+            persist(home / "session.json", metadata)
         return {"session_id": identity, **result}
 
     def asset_import(
