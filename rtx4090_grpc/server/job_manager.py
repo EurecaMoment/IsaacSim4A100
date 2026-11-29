@@ -267,6 +267,8 @@ class JobManager:
             record["phase"] = progress.get("phase", record.get("phase", ""))
             record["frames_done"] = progress.get("frames_done", record.get("frames_done", 0))
             record["frames_total"] = progress.get("frames_total", record.get("frames_total", 0))
+        if record.get("published_frame_count"):
+            record["frames_done"] = record["published_frame_count"]
         return record
 
     # ------------------------------------------------------------------
@@ -346,6 +348,7 @@ class JobManager:
             result["frames"].sort(key=lambda item: order[item["view_id"]])
             record.setdefault("artifact_manifest", []).extend(entries)
             record["published_frame_count"] = len(result["frames"])
+            record["frames_total"] = len(order)
             self._write_record(job_id, record)
             self._notify_watchers()
 
@@ -469,24 +472,21 @@ class JobManager:
     def download_open(self, job_id: str, artifact_id: str, offset: int,
                       chunk_bytes: int) -> dict[str, Any]:
         """下载前校验，返回 {path, size}；失败抛对应异常。"""
-        record = self._read_record(job_id)
-        if record is None:
-            raise ArtifactNotFound(f"任务不存在: {job_id}")
-        state = record.get("state")
-        if state not in _DOWNLOADABLE and not record.get("published_frame_count"):
-            raise JobNotReady(f"任务尚未成功，当前状态: {state}")
-        if record.get("artifacts_released"):
-            raise ArtifactReleased("artifacts_released: 任务产物已被清理")
-        index = {a["artifact_id"]: a for a in record.get("artifact_manifest", [])}
-        artifact = index.get(artifact_id)
-        if artifact is None:
-            raise ArtifactNotFound(f"artifact_id 不属于该任务: {artifact_id}")
-        size = int(artifact["size_bytes"])
-        if offset > size:
-            raise OutOfRange(f"offset {offset} 超过文件大小 {size}")
-
-        # 并发流控制
         with self.lock:
+            record = self._read_record(job_id)
+            if record is None:
+                raise ArtifactNotFound(f"任务不存在: {job_id}")
+            state = record.get("state")
+            if state not in _DOWNLOADABLE and not record.get("published_frame_count"):
+                raise JobNotReady(f"任务尚未成功，当前状态: {state}")
+            if record.get("artifacts_released"):
+                raise ArtifactReleased("artifacts_released: 任务产物已被清理")
+            artifact = next((a for a in record.get("artifact_manifest", []) if a["artifact_id"] == artifact_id), None)
+            if artifact is None:
+                raise ArtifactNotFound(f"artifact_id 不属于该任务: {artifact_id}")
+            size = int(artifact["size_bytes"])
+            if offset > size:
+                raise OutOfRange(f"offset {offset} 超过文件大小 {size}")
             active = self._downloads.get(job_id, 0)
             if active >= self.settings.max_download_streams:
                 raise TooManyStreams(

@@ -163,8 +163,8 @@ class CapturePool:
                 self.allocations.pop(job_id, None)
                 now = time.time()
                 record = state.status(job_id)
-                record.pop("ready_capture", None)
                 if error is None:
+                    record.pop("ready_capture", None)
                     record.update(state="succeeded", result=result)
                     state.completed += 1
                 else:

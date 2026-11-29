@@ -60,6 +60,7 @@ class PublicationTest(unittest.TestCase):
                     manager.publish_retained_frame(job_id, metadata, back)
                     early = next(watch)
                     self.assertEqual(early.native_job.revision, 3)
+                    self.assertEqual((early.frames_done, early.frames_total), (1, 2))
                     result = MessageToDict(early.native_job.result)
                     self.assertEqual(result["session_id"], session)
                     self.assertEqual(result["physics_tick"], 180)
