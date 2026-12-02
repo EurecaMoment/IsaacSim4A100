@@ -93,6 +93,7 @@ def capture_camera_views(stage, values):
                 camera.CreateFocalLengthAttr(focal)
                 camera.CreateHorizontalApertureAttr(aperture)
                 camera.CreateVerticalApertureAttr(aperture)
+                camera.CreateClippingRangeAttr(Gf.Vec2f(0.01 / UsdGeom.GetStageMetersPerUnit(stage), 1e6))
                 paths.append(path)
                 view_ids.append(identity)
         yield paths, view_ids

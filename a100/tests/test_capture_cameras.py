@@ -55,6 +55,7 @@ class FrozenCameraTests(unittest.TestCase):
                 self.assertEqual(ids, ["top/right"])
                 (path,) = paths
                 camera = UsdGeom.Camera.Get(stage, path)
+                self.assertAlmostEqual(camera.GetClippingRangeAttr().Get()[0] * UsdGeom.GetStageMetersPerUnit(stage), .01)
                 world = camera.ComputeLocalToWorldTransform(Usd.TimeCode.Default())
                 self.assertEqual(list(world.ExtractTranslation()), [1, 2, 3])
                 self.assertAlmostEqual(world[2][2], 1)
