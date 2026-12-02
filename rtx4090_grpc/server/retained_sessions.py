@@ -377,7 +377,12 @@ class RetainedSessions(Sessions):
         import omni.replicator.core as rep
 
         products = []
-        tiled = len(views) > 1 and settings["tiled"] and callable(getattr(rep.create, "render_product_tiled", None))
+        # A tiled Hydra product shares the first camera's lens across its tiles.
+        # Separate render products still run in the same frozen orchestrator step.
+        same_lens = all(math.isclose(view["fov_degrees"], views[0]["fov_degrees"], abs_tol=1e-6)
+                        for view in views)
+        tiled = (len(views) > 1 and same_lens and settings["tiled"]
+                 and callable(getattr(rep.create, "render_product_tiled", None)))
         warmup_frames = settings["warmup_frames"]
         aov_device = f"cuda:{self.queue.gpu}" if settings["aov_device"] == "cuda" else "cpu"
         # Capture geometry once on the frozen pose after saving the full RGB exposure.

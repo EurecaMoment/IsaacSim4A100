@@ -51,7 +51,10 @@ class RetainedCameraBatchTests(unittest.TestCase):
     def test_late_geometry_preserves_full_exposure_before_extra_frozen_step(self):
         self.check_frozen_batch(defer_geometry=True)
 
-    def check_frozen_batch(self, defer_geometry):
+    def test_mixed_focal_lengths_share_a_step_without_sharing_a_tiled_lens(self):
+        self.check_frozen_batch(defer_geometry=False, mixed_lenses=True)
+
+    def check_frozen_batch(self, defer_geometry, mixed_lenses=False):
         try:
             from pxr import Sdf, Usd, UsdGeom
         except ImportError:
@@ -67,6 +70,9 @@ class RetainedCameraBatchTests(unittest.TestCase):
              "target": [0, 0, 0], "focal_length_mm": 35, "horizontal_aperture_mm": 36}
             for i in range(16)
         ]
+        if mixed_lenses:
+            for view in views[1::2]:
+                view["focal_length_mm"] = 80
         values = {"camera_views": views, "spp": 256, "size": 64, "annotations": True}
         metadata = {"state": "closed", "observation": {"bodies": []}, "physics_tick": 180}
         omni = MagicMock()
@@ -159,10 +165,13 @@ class RetainedCameraBatchTests(unittest.TestCase):
                 "server.retained_sessions.asyncio.ensure_future", side_effect=lambda future: future), patch(
                 "server.retained_sessions.write_annotated_frame", new=write_frame):
             settings_file = Path(tmp) / "operator.json"
-            settings_file.write_text(json.dumps({"defer_geometry": defer_geometry}))
+            settings_file.write_text(json.dumps({"defer_geometry": defer_geometry, "tiled": mixed_lenses}))
             os.environ["RTX4090_RETAINED_RENDER_SETTINGS"] = str(settings_file)
             result = RetainedSessions(Path(tmp), queue).scene_capture(stage, metadata, values, Path(tmp))
             first, second = result["render_groups"]
+            if mixed_lenses:
+                rep.create.render_product_tiled.assert_not_called()
+                self.assertFalse(first["tiled"] or second["tiled"])
             self.assertLessEqual(first["readback_complete_unix"], second["render_start_unix"])
             self.assertLessEqual(second["render_start_unix"], first["last_write_unix"])
             self.assertGreaterEqual(first["writer_tail_seconds"], 0)
@@ -187,7 +196,8 @@ class RetainedCameraBatchTests(unittest.TestCase):
             self.assertEqual([frame["view_id"] for frame in result["frames"]], [v["id"] for v in views])
             for i, (view, frame) in enumerate(zip(views, result["frames"])):
                 np.testing.assert_allclose(np.asarray(frame["camera_world"])[:3, 3], view["position"], atol=1e-6)
-                self.assertAlmostEqual(frame["fov_degrees"], math.degrees(2 * math.atan(18 / 35)), places=4)
+                self.assertAlmostEqual(frame["fov_degrees"],
+                                       math.degrees(2 * math.atan(18 / view["focal_length_mm"])), places=4)
                 self.assertFalse(stage.GetPrimAtPath(frame["camera"]))
                 with Image.open(frame["image"]) as image:
                     self.assertEqual(image.size, (64, 64))
