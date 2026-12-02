@@ -12,7 +12,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import numpy as np
-from pxr import Gf, Sdf, Usd, UsdGeom, UsdLux, UsdShade
+from pxr import Ar, Gf, Sdf, Usd, UsdGeom, UsdLux, UsdShade
 
 from a100sim.scenes.physics_state import validate_retained_poses
 from a100sim.scenes.sessions import Sessions, prim_path
@@ -228,28 +228,43 @@ class RetainedSessions(Sessions):
         return Path(os.environ["ISAAC_SIM_DIR"]) / "kit/mdl/core/Base"
 
     def _resolve_omnipbr(self, stage):
-        """Resolve the installed MDL module and repair old BenchForge string subidentifiers."""
+        """Resolve legacy and packaged copies of the installed OmniPBR module."""
         resolved = []
+        packaged_modules = {}
+        installed = self.mdl_library() / "OmniPBR.mdl"
         layer = stage.GetEditTarget().GetLayer()
         for prim in stage.Traverse():
             if not prim.IsA(UsdShade.Shader):
                 continue
             shader = UsdShade.Shader(prim)
             source = shader.GetSourceAsset("mdl")
-            if not source or source.path != "OmniPBR.mdl":
-                continue
             attr = prim.GetAttribute("info:mdl:sourceAsset:subIdentifier")
-            if not attr or attr.Get() != "OmniPBR" or attr.GetTypeName() != Sdf.ValueTypeNames.String:
+            if not source or not attr or attr.Get() != "OmniPBR":
                 continue
-            # GetSourceAssetSubIdentifier only reads tokens. An authored string of the
-            # same spelling is invisible to MDL discovery; create the correct typed spec
-            # in this job's anonymous render layer without editing the source layer.
-            spec = Sdf.CreatePrimInLayer(layer, prim.GetPath())
-            token = Sdf.AttributeSpec(spec, attr.GetName(), Sdf.ValueTypeNames.Token, Sdf.VariabilityUniform)
-            token.default = "OmniPBR"
+            legacy = source.path == "OmniPBR.mdl" and attr.GetTypeName() == Sdf.ValueTypeNames.String
+            if legacy:
+                path = Path(source.resolvedPath) if source.resolvedPath else installed
+            else:
+                package = source.resolvedPath or source.path
+                if not Ar.IsPackageRelativePath(package):
+                    continue
+                if package not in packaged_modules:
+                    outer, member = Ar.SplitPackageRelativePathInner(package)
+                    packaged_modules[package] = False
+                    if Path(member).name == installed.name and Path(outer).is_file() and installed.is_file():
+                        with zipfile.ZipFile(outer) as archive:
+                            # OpenUSD packages the shader but misses MDL-to-MDL imports.
+                            # Use the installed library only for an identical module.
+                            packaged_modules[package] = archive.read(member) == installed.read_bytes()
+                if not packaged_modules[package]:
+                    continue
+                path = installed
+            if attr.GetTypeName() == Sdf.ValueTypeNames.String:
+                spec = Sdf.CreatePrimInLayer(layer, prim.GetPath())
+                token = Sdf.AttributeSpec(spec, attr.GetName(), Sdf.ValueTypeNames.Token, Sdf.VariabilityUniform)
+                token.default = "OmniPBR"
             if shader.GetSourceAssetSubIdentifier("mdl") != "OmniPBR":
                 raise ValueError(f"Cannot resolve OmniPBR shader subidentifier on {prim.GetPath()}")
-            path = Path(source.resolvedPath) if source.resolvedPath else self.mdl_library() / "OmniPBR.mdl"
             if not path.is_file():
                 raise ValueError(f"OmniPBR material module is unavailable: {path}")
             shader.SetSourceAsset(Sdf.AssetPath(str(path)), "mdl")
