@@ -8,7 +8,7 @@ state="${ISAACSIM_STATE_ROOT:-$code/state}/tianshu/$(hostname -s)/gpu-$ISAACSIM_
 export COREX_ROOT="${COREX_ROOT:-/usr/local/corex}"
 export LD_LIBRARY_PATH="$COREX_ROOT/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export PATH="$COREX_ROOT/bin:$PATH"
-export TIANSHU_CAMERA_LIBRARY="$root/libcamera-v2.so"
+export TIANSHU_CAMERA_LIBRARY="$root/libcamera-v3.so"
 export PYTHONPATH="$code:$code/a100:$code/rtx4090_grpc/generated${PYTHONPATH:+:$PYTHONPATH}"
 export A100SIM_ROOT="$root" A100SIM_STATE_ROOT="$state" A100SIM_LOCAL_STATE="$state"
 export A100SIM_ASSET_ROOT="${TIANSHU_ASSET_ROOT:-$root/assets}"
@@ -29,6 +29,7 @@ if [[ "$action" == prepare || "$action" == prepare-grpc ]]; then
         "$COREX_ROOT/bin/clang++" -x ivcore --cuda-path="$COREX_ROOT" --cuda-gpu-arch=ivcore20 \
             --gcc-install-dir="$gcc_lib" -Wno-unknown-cuda-version -O2 -shared -fPIC \
             "$code/tianshu/camera.cu" -L"$COREX_ROOT/lib64" -lcudart -o "$tmp"
+        chmod 755 "$tmp"
         mv -f -- "$tmp" "$TIANSHU_CAMERA_LIBRARY"
     else
         if [[ ! -x "$gateway" ]]; then

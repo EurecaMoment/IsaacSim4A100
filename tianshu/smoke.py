@@ -10,7 +10,7 @@ from a100sim.materials import author_material
 from PIL import Image
 from pxr import Gf, Usd, UsdGeom, UsdLux, UsdPhysics, UsdShade
 from tianshu.camera import CameraScene
-from tianshu.physics import ScenePhysics
+from tianshu.physics import CorexPrimitives, ScenePhysics
 from tianshu.worker import RUNTIME, Simulation
 
 
@@ -85,6 +85,30 @@ def check_direct_materials(directory):
     return differences
 
 
+def check_stack(queue, directory):
+    bodies = [
+        {"id": f"level_{i}", "shape": "cube", "size": [0.2] * 3, "position": [0, 0, 0.14 + 0.22 * i], "mass": 1}
+        for i in range(8)
+    ]
+    # A solver that reorders the public result alongside its contact order fails this case.
+    scene = {"bodies": list(reversed(bodies)), "steps": 600, "dt": 1 / 240, "gravity": 9.81, "ground": True}
+    request = queue.prepare(scene)
+    assert CorexPrimitives.columns(request) is not None
+    folder = directory / "stack"
+    folder.mkdir(exist_ok=True)
+    result = queue.process(request, folder)
+    expected = [0.1 + 0.2 * i for i in reversed(range(8))]
+    z = [b["pose_xyzw"][2] for b in result["bodies"]]
+    np.testing.assert_allclose(z, expected, atol=0.01)
+    if os.environ.get("TIANSHU_PHYSICS") != "physx" and result["physics_device"] != "corex":
+        raise RuntimeError("Centered stack did not run on COREX")
+    # A small sideways offset requires torques and friction from the general solver.
+    scene["bodies"][0]["position"][0] = 0.025
+    if CorexPrimitives.columns(queue.prepare(scene)) is not None:
+        raise RuntimeError("An offset stack was accepted by the vertical solver")
+    return {"device": result["physics_device"], "top_center_m": z[0], "bottom_center_m": z[-1]}
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, required=True)
@@ -134,6 +158,7 @@ def main():
                 else None,
                 "semantic_labels": labels,
                 "material_mean_rgb_differences": check_direct_materials(directory),
+                "centered_stack": check_stack(queue, directory),
                 "image": final["image"],
             },
             ensure_ascii=False,

@@ -5,8 +5,6 @@ import json
 import os
 from pathlib import Path
 
-from pxr import Usd
-
 from a100sim.network import require_loopback
 from a100sim.physics_service import PhysicsQueue
 from a100sim.scenes.capture_cameras import capture_camera_views, validate_capture_state
@@ -15,6 +13,7 @@ from a100sim.scenes.physics_state import validate_retained_poses
 from a100sim.scenes.service import SceneQueue
 from a100sim.scenes.sessions import Sessions
 from a100sim.service_queue import integer, persist, start_http
+from pxr import Usd
 from tianshu.camera import CameraScene
 from tianshu.physics import CorexPrimitives, ScenePhysics
 
@@ -27,7 +26,7 @@ class Simulation(PhysicsQueue):
 
     def create_physics(self, stage):
         if self.native_request is not None:
-            return CorexPrimitives(self.native_request)
+            return CorexPrimitives(*self.native_request)
         return ScenePhysics(stage)
 
     def prepare(self, value):
@@ -60,21 +59,22 @@ class Simulation(PhysicsQueue):
         mode = os.environ.get("TIANSHU_PHYSICS", "auto")
         if mode not in {"auto", "corex", "physx"}:
             raise ValueError("TIANSHU_PHYSICS must be auto, corex or physx")
-        native = mode != "physx" and CorexPrimitives.supports(request)
+        columns = CorexPrimitives.columns(request) if mode != "physx" else None
+        native = columns is not None
         if mode == "corex" and not native:
             raise ValueError("This scene needs general contact dynamics; set TIANSHU_PHYSICS=physx or auto")
-        self.native_request = request if native else None
+        self.native_request = (request, columns) if native else None
         try:
             result = super().process(request, directory)
         finally:
             self.native_request = None
         result.update(
-            physics_backend="COREX isolated primitives" if native else "OVPhysX",
+            physics_backend="COREX vertical contacts" if native else "OVPhysX",
             physics_device="corex" if native else "cpu",
             physical_gpu=int(os.environ["ISAACSIM_GPU_INDEX"]),
             gpu_pci=os.environ["ISAACSIM_GPU_PCI"],
             cpu_fallback=not native,
-            collision="Independent vertical rigid bodies with inelastic ground contact"
+            collision="Inelastic vertical contacts on the ground and between centered cuboids"
             if native
             else result["collision"],
             render_device="COREX" if request["render"] else None,
@@ -136,7 +136,7 @@ def main():
     if scene_mode:
         queue.sessions = RetainedSessions(args.output / "sessions")
     queue.details.update(
-        physics_backend="OVPhysX" if scene_mode else "COREX isolated primitives / OVPhysX",
+        physics_backend="OVPhysX" if scene_mode else "COREX vertical contacts / OVPhysX",
         physics_device="cpu" if scene_mode else "per job",
         render_backend="tianshu",
         render_variant="tianshu",

@@ -1,8 +1,9 @@
-"""Use native COREX for isolated primitives and OVPhysX for general USD contacts."""
+"""Use COREX for vertical primitive contacts and OVPhysX for general USD dynamics."""
 
 import ctypes as ct
 import os
 from fnmatch import fnmatchcase
+from itertools import pairwise
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -129,32 +130,54 @@ class ScenePhysics:
 
 
 class CorexPrimitives:
-    """Vertical dynamics with zero-restitution floor contacts for disjoint XY footprints."""
+    """Vertical contact dynamics for isolated bodies and centered columns of cuboids."""
 
     device = "corex"
     layout = np.dtype([("z", "<f4"), ("velocity", "<f4"), ("half_height", "<f4"), ("dynamic", "<i4")])
 
     @staticmethod
-    def supports(request):
-        rectangles = []
-        for body in request["bodies"]:
+    def columns(request):
+        groups = {}
+        bounds = []
+        for i, body in enumerate(request["bodies"]):
             if body["shape"] == "sphere":
                 half = np.full(3, body["radius"])
             elif body["shape"] == "cube" and body["orientation_xyzw"] in ([0, 0, 0, 1], [0, 0, 0, -1]):
                 half = np.asarray(body["size"]) / 2
             else:
-                return False
+                return None
             xy = np.asarray(body["position"][:2])
             lower, upper = xy - half[:2], xy + half[:2]
             # The shared USD author uses a finite 200 x 200 m slab, 0.2 m thick.
             if request["ground"] and (np.any(lower < -100) or np.any(upper > 100) or body["position"][2] < half[2]):
-                return False
-            if any(np.all(upper >= low) and np.all(high >= lower) for low, high in rectangles):
-                return False
-            rectangles.append((lower, upper))
-        return True
+                return None
+            key = tuple(xy)
+            if key not in groups:
+                groups[key] = []
+            for low, high, other in bounds:
+                if not (np.all(upper >= low) and np.all(high >= lower)):
+                    continue
+                # Coincident cuboid footprints keep the contact force through both centers.
+                if (
+                    body["shape"] != "cube"
+                    or other["shape"] != "cube"
+                    or not (np.array_equal(low, lower) and np.array_equal(high, upper))
+                ):
+                    return None
+            bounds.append((lower, upper, body))
+            groups[key].append((body["position"][2], float(half[2]), body["mass"], i))
+        columns = []
+        for group in groups.values():
+            group.sort()
+            for lower_body, upper_body in pairwise(group):
+                # With gravity as the only applied force, a body can meet a slower body below
+                # only after the latter is supported. A static bottom or the ground can support it.
+                if upper_body[2] == 0 or upper_body[0] - upper_body[1] < lower_body[0] + lower_body[1] - 1e-7:
+                    return None
+            columns.append([row[3] for row in group])
+        return columns
 
-    def __init__(self, request):
+    def __init__(self, request, columns):
         self.view = self
         self.gravity = request["gravity"]
         self.ground = request["ground"]
@@ -167,6 +190,8 @@ class CorexPrimitives:
             b["radius"] if b["shape"] == "sphere" else b["size"][2] / 2 for b in request["bodies"]
         ]
         self.states["dynamic"] = [b["mass"] > 0 for b in request["bodies"]]
+        self.order = np.asarray([i for column in columns for i in column], dtype=np.int32)
+        self.offsets = np.cumsum([0, *(len(column) for column in columns)], dtype=np.int32)
 
     def create_rigid_body_view(self, pattern):
         return Bodies(self, [p for p in self.paths if fnmatchcase(p, pattern)])
@@ -185,14 +210,29 @@ class CorexPrimitives:
 
     def step(self, steps, dt):
         module = ct.CDLL(os.environ["TIANSHU_CAMERA_LIBRARY"])
-        function = module.tianshu_step
+        function = module.tianshu_step_columns
         function.restype = ct.c_char_p
-        function.argtypes = [ct.c_int, ct.c_void_p, ct.c_int, ct.c_int, ct.c_float, ct.c_float, ct.c_int, ct.c_void_p]
+        function.argtypes = [
+            ct.c_int,
+            ct.c_void_p,
+            ct.c_int,
+            ct.c_void_p,
+            ct.c_void_p,
+            ct.c_int,
+            ct.c_int,
+            ct.c_float,
+            ct.c_float,
+            ct.c_int,
+            ct.c_void_p,
+        ]
         pci = ct.create_string_buffer(32)
         error = function(
             int(os.environ["ISAACSIM_GPU_INDEX"]),
             self.states.ctypes.data,
             len(self.states),
+            self.order.ctypes.data,
+            self.offsets.ctypes.data,
+            len(self.offsets) - 1,
             steps,
             dt,
             self.gravity,

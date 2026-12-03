@@ -3,9 +3,9 @@
 import os
 from dataclasses import replace
 from pathlib import Path
+from typing import ClassVar
 
 import grpc
-
 from a100sim.rpc.catalog import build_catalog, resolve_feature
 from a100sim.rpc.errors import ServiceError
 from a100sim.rpc.scenes import PREVIEW_OPERATION, PREVIEW_PARAMETER_SCHEMA, SceneBackend
@@ -15,8 +15,8 @@ from a100sim.scenes.contracts import PARAMETER_SCHEMAS
 
 class TianshuBackend(SceneBackend):
     runtime_version = "OVPhysX / OpenUSD / Iluvatar COREX"
-    scene_schemas = {**PARAMETER_SCHEMAS, PREVIEW_OPERATION: PREVIEW_PARAMETER_SCHEMA}
-    features = {"scene.assemble", "usd.stage_output", *("sessions." + name for name in scene_schemas)}
+    scene_schemas: ClassVar = {**PARAMETER_SCHEMAS, PREVIEW_OPERATION: PREVIEW_PARAMETER_SCHEMA}
+    features: ClassVar = {"scene.assemble", "usd.stage_output", *("sessions." + name for name in scene_schemas)}
 
     @staticmethod
     def configure(settings):
@@ -59,7 +59,7 @@ class TianshuBackend(SceneBackend):
         health = await self.health()
         for item in values:
             if item.name in {"simulate", "randomize"}:
-                item.scope = "Independent COREX rigid bodies or general CPU PhysX, with optional COREX RGB-D and IDs"
+                item.scope = "COREX vertical contacts and centered cuboid stacks, or general CPU PhysX, with optional COREX RGB-D and IDs"
             if item.name in {"extension.physics.step", "extension.world.observe"}:
                 item.scope = "Retained USD poses and velocities from CPU PhysX"
             if item.name == "extension." + PREVIEW_OPERATION:
@@ -71,7 +71,7 @@ class TianshuBackend(SceneBackend):
     def catalog(self, capabilities):
         catalog = build_catalog(capabilities)
         catalog.simulator_version = self.runtime_version
-        catalog.validation_scope = "Independent COREX physics, CPU PhysX, OpenUSD and COREX geometry camera on TG-V200"
+        catalog.validation_scope = "COREX vertical contacts, CPU PhysX, OpenUSD and COREX geometry camera on TG-V200"
         for d in list(catalog.domains):
             for f in list(d.features):
                 if f.id not in self.features:

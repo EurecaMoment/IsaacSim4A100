@@ -40,7 +40,7 @@ bash deploy.sh serve-grpc
 
 | 环节 | 实现与范围 |
 | --- | --- |
-| 天数原生刚体 | 独立下落的球体、轴对齐立方体和水平地面接触在 TG-V200 上步进。水平投影重叠、网格、倾斜方块或超出地面的物体交给通用求解器。严格真卡模式 `TIANSHU_PHYSICS=corex` 会拒绝需要通用接触的请求。 |
+| 天数原生刚体 | TG-V200 求解独立球体、轴对齐方块的竖直下落与地面接触，以及水平投影完全重合的方块堆叠。方块从静止开始，可有间距、不同高度或静止底座，接触采用零恢复系数。多个堆叠列在卡上并行。错位、倾斜、初始穿透、一般碰撞、关节和持久 USD 会话使用 CPU PhysX。严格真卡模式 `TIANSHU_PHYSICS=corex` 会拒绝超出原生范围的通用作业。 |
 | 通用物理 | NVIDIA OVPhysX 读取 OpenUSD，CPU 求解重力、物体间碰撞和刚体位姿，支持几何体以及已有 mesh.npz 的凸包碰撞。持久场景使用这一路径。`TIANSHU_PHYSICS=physx` 对通用接口强制使用 PhysX。`simulation.json` 返回实际的 `physics_device` 和 `physics_backend`。 |
 | 相机与材质 | TG-V200 原生 COREX 主射线与阴影射线。支持透视相机、立方体、球体、胶囊体、圆柱、圆锥、静态拓扑的多边形网格和顶点色。方向光、点光和矩形光支持 PreviewSurface 金属度与粗糙度的 GGX 直接光照。矩形光按中心光源近似，穹顶光提供漫反射环境光。输出 RGB、米制轴向深度和距离、世界法线、实例 ID 和语义 ID。 |
 | 接口边界 | 全量 NVIDIA Kit、CUDA GPU PhysX、原生 RTX 相机、RTX LiDAR、MDL 路径追踪、Gaussian、Replicator 和 Isaac Lab 训练均不在此后端提供的能力中。gRPC 的可用操作按本后端独立报告。 |

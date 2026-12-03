@@ -1,7 +1,7 @@
 # IsaacSim4A100
 
 `tianshu` 分支增加了 Iluvatar TG-V200 OAM 的第三条部署路径。统一入口会调用 COREX 的
-`ixsmi` 选卡。天数后端使用 OpenUSD，独立刚体步进和相机渲染在 TG-V200 上执行，通用接触求解使用 CPU PhysX。
+`ixsmi` 选卡。天数后端使用 OpenUSD，独立刚体、居中方块堆叠和相机渲染在 TG-V200 上执行，通用接触与关节由 CPU PhysX 求解。
 安装、接口、实测范围与运行命令见 [天数部署说明](tianshu/README.md)。
 
 ## 统一部署
@@ -12,7 +12,7 @@
 | --- | --- | --- |
 | GeForce RTX 4090 | 官方 RTX / Replicator | RGB、米制深度、语义标签、USD |
 | A100 / A800 | Mitsuba / Dr.Jit CUDA，关闭 Kit RTX | RGB、mesh / 自定义 Gaussian、USD、常驻批量快速路径 |
-| Iluvatar TG-V200 OAM | COREX `ivcore20` | 独立刚体 GPU 步进、通用 CPU PhysX、USD、RGB-D、语义和实例 ID、持久场景和预览 |
+| Iluvatar TG-V200 OAM | COREX `ivcore20` | GPU 独立刚体与居中方块堆叠、通用 CPU PhysX、USD、RGB-D、语义和实例 ID、持久场景和预览 |
 
 ```bash
 git clone --branch tianshu https://github.com/EurecaMoment/IsaacSim4A100.git

@@ -163,29 +163,42 @@ extern "C" const char *tianshu_render_v2(int gpu,const Camera *c,int size,int sp
 
 namespace {
 struct Body { float z, velocity, half_height; int dynamic; };
-__global__ void step_independent(Body *bodies,int count,int steps,float dt,float gravity,int ground) {
-    int i=blockIdx.x*blockDim.x+threadIdx.x;
-    if(i>=count || !bodies[i].dynamic) return;
-    Body b=bodies[i];
+__global__ void step_columns(Body *bodies,const int *order,const int *offsets,int columns,
+                             int steps,float dt,float gravity,int ground) {
+    const int column=blockIdx.x*blockDim.x+threadIdx.x;
+    if(column>=columns) return;
+    const int begin=offsets[column],end=offsets[column+1];
     for(int t=0;t<steps;++t) {
-        b.velocity-=gravity*dt;
-        b.z+=b.velocity*dt;
-        if(ground && b.z<=b.half_height) {
-            b.z=b.half_height;
-            b.velocity=fmaxf(0.f,b.velocity);
+        bool has_surface=ground!=0;
+        float surface=0.f,surface_velocity=0.f;
+        for(int slot=begin;slot<end;++slot) {
+            Body &body=bodies[order[slot]];
+            if(body.dynamic) {
+                body.velocity-=gravity*dt;
+                body.z+=body.velocity*dt;
+                if(has_surface && body.z-body.half_height <= surface) {
+                    body.z=surface+body.half_height;
+                    body.velocity=fmaxf(body.velocity,surface_velocity);
+                }
+            }
+            surface=body.z+body.half_height;
+            surface_velocity=body.velocity;
+            has_surface=true;
         }
     }
-    bodies[i]=b;
 }
 }
 
-extern "C" const char *tianshu_step(int gpu,Body *host,int count,int steps,float dt,float gravity,
-                                    int ground,char *pci) {
-    Buffer bodies;
+extern "C" const char *tianshu_step_columns(int gpu,Body *host,int count,const int *order,const int *offsets,
+                                           int columns,int steps,float dt,float gravity,int ground,char *pci) {
+    Buffer bodies,indices,starts;
     CHECK(cudaSetDevice(gpu));
     CHECK(cudaDeviceGetPCIBusId(pci,32,gpu));
     CHECK(bodies.allocate(sizeof(Body)*count,host));
-    step_independent<<<(count+127)/128,128>>>((Body *)bodies.ptr,count,steps,dt,gravity,ground);
+    CHECK(indices.allocate(sizeof(int)*count,order));
+    CHECK(starts.allocate(sizeof(int)*(columns+1),offsets));
+    step_columns<<<(columns+127)/128,128>>>((Body *)bodies.ptr,(const int *)indices.ptr,
+        (const int *)starts.ptr,columns,steps,dt,gravity,ground);
     CHECK(cudaGetLastError());
     CHECK(cudaDeviceSynchronize());
     CHECK(cudaMemcpy(host,bodies.ptr,sizeof(Body)*count,cudaMemcpyDeviceToHost));
