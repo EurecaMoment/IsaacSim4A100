@@ -1,0 +1,280 @@
+"""Render the current OpenUSD stage on the selected COREX device."""
+
+import ctypes as ct
+import math
+import os
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+from pxr import Usd, UsdGeom, UsdLux, UsdShade
+
+from a100sim.annotations import write_primary_surfaces
+from a100sim.solid_geometry import solid_topology
+
+TRIANGLE = np.dtype([("points", "<f4", (3, 3)), ("colors", "<f4", (3, 3)), ("instance", "<i4")])
+NODE = np.dtype([("lo", "<f4", 3), ("hi", "<f4", 3), ("first", "<i4"), ("count", "<i4"), ("right", "<i4")])
+
+
+def topology(prim):
+    if prim.IsA(UsdGeom.Cube):
+        points = np.array(
+            [[-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1], [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]]
+        ) * (UsdGeom.Cube(prim).GetSizeAttr().Get() / 2)
+        indices = np.array([0, 3, 2, 1, 4, 5, 6, 7, 0, 1, 5, 4, 3, 7, 6, 2, 0, 4, 7, 3, 1, 2, 6, 5])
+        return points, indices, np.full(6, 4)
+    if prim.IsA(UsdGeom.Sphere):
+        rings, slices = 20, 40
+        lat = np.linspace(-np.pi / 2, np.pi / 2, rings + 1)[:, None]
+        lon = np.arange(slices) * (2 * np.pi / slices)
+        points = np.stack(
+            np.broadcast_arrays(np.cos(lat) * np.cos(lon), np.cos(lat) * np.sin(lon), np.sin(lat)), axis=-1
+        ).reshape(-1, 3)
+        lower = np.arange(rings * slices).reshape(rings, slices)
+        right = np.roll(lower, -1, axis=1)
+        faces = np.stack((lower, right, right + slices, lower + slices), axis=-1)
+        return points * UsdGeom.Sphere(prim).GetRadiusAttr().Get(), faces.ravel(), np.full(lower.size, 4)
+    if prim.IsA(UsdGeom.Mesh):
+        mesh = UsdGeom.Mesh(prim)
+        if mesh.GetSubdivisionSchemeAttr().Get() not in (None, "none"):
+            raise ValueError(f"Subdivision meshes require tessellation: {prim.GetPath()}")
+        return (
+            np.asarray(mesh.GetPointsAttr().Get()),
+            np.asarray(mesh.GetFaceVertexIndicesAttr().Get()),
+            np.asarray(mesh.GetFaceVertexCountsAttr().Get()),
+        )
+    if prim.GetTypeName() in {"Capsule", "Cylinder", "Cone"}:
+        points, faces = solid_topology(prim)
+        return points, faces.ravel(), np.full(len(faces), 3)
+    raise ValueError(f"Unsupported camera geometry {prim.GetTypeName()} at {prim.GetPath()}")
+
+
+def triangles(prim, transform, number):
+    points, indices, counts = topology(prim)
+    if points.ndim != 2 or points.shape[1] != 3 or not np.isfinite(points).all() or np.any(counts < 3):
+        raise ValueError(f"Invalid mesh points or face counts: {prim.GetPath()}")
+    if counts.sum() != len(indices) or np.any(indices < 0) or np.any(indices >= len(points)):
+        raise ValueError(f"Invalid face indices: {prim.GetPath()}")
+    starts = np.cumsum(counts) - counts
+    repeats = counts - 2
+    first = np.repeat(starts, repeats)
+    within = np.arange(len(first)) - np.repeat(np.cumsum(repeats) - repeats, repeats)
+    corners = np.column_stack((first, first + within + 1, first + within + 2))
+    ids = indices[corners]
+    out = np.empty(len(ids), TRIANGLE)
+    out["points"] = (points @ transform[:3, :3] + transform[3, :3])[ids]
+    out["instance"] = number
+    out["colors"] = (0.5, 0.5, 0.5)
+    color = UsdGeom.Gprim(prim).GetDisplayColorPrimvar()
+    if color and color.HasValue():
+        values = np.asarray(color.ComputeFlattened())
+        modes = {"vertex": ids, "varying": ids, "faceVarying": corners}
+        mode = color.GetInterpolation()
+        if mode in modes:
+            out["colors"] = values[modes[mode]]
+        elif mode == "uniform":
+            out["colors"] = np.repeat(values, repeats, axis=0)[:, None, :]
+        elif mode == "constant":
+            out["colors"] = values[0]
+        else:
+            raise ValueError(f"Unsupported displayColor interpolation: {mode}")
+    material, _ = UsdShade.MaterialBindingAPI(prim).ComputeBoundMaterial()
+    if material:
+        surface, _, _ = material.ComputeSurfaceSource()
+        diffuse = surface.GetInput("diffuseColor") if surface else None
+        if diffuse and not diffuse.HasConnectedSource() and diffuse.Get() is not None:
+            out["colors"] = diffuse.Get()
+    return out
+
+
+def acceleration(items):
+    if not len(items) or len(items) > 8_000_000:
+        raise ValueError("A camera scene requires 1 to 8 million triangles")
+    lo, hi = items["points"].min(axis=1), items["points"].max(axis=1)
+    centers = (lo + hi) * 0.5
+    order = np.arange(len(items))
+    nodes = []
+
+    def split(start, end):
+        ids = order[start:end]
+        lower, upper = lo[ids].min(axis=0), hi[ids].max(axis=0)
+        i = len(nodes)
+        nodes.append((lower, upper, start, end - start, 0))
+        if end - start > 8:
+            axis = np.ptp(centers[ids], axis=0).argmax()
+            half = (end - start) // 2
+            order[start:end] = ids[np.argpartition(centers[ids, axis], half)]
+            left = split(start, start + half)
+            right = split(start + half, end)
+            nodes[i] = (lower, upper, left, 0, right)
+        return i
+
+    split(0, len(items))
+    return items[order], np.array(nodes, NODE)
+
+
+class CameraScene:
+    def __init__(self, stage):
+        cache = UsdGeom.XformCache()
+        self.cameras = {}
+        self.meters = UsdGeom.GetStageMetersPerUnit(stage)
+        parts, self.instances, self.classes = [], {}, {"background": 0}
+        self.ambient = np.zeros(3)
+        self.lights = []
+        for prim in Usd.PrimRange.Stage(stage, Usd.TraverseInstanceProxies()):
+            if not prim.IsA(UsdGeom.Imageable) or UsdGeom.Imageable(prim).ComputeVisibility() == "invisible":
+                continue
+            matrix = np.array(cache.GetLocalToWorldTransform(prim))
+            if prim.IsA(UsdGeom.Camera):
+                camera = UsdGeom.Camera(prim)
+                if camera.GetProjectionAttr().Get() == "perspective":
+                    tangent = camera.GetHorizontalApertureAttr().Get() / (2 * camera.GetFocalLengthAttr().Get())
+                    self.cameras[str(prim.GetPath())] = (matrix, tangent, tuple(camera.GetClippingRangeAttr().Get()))
+            if prim.IsA(UsdLux.DomeLight) or prim.IsA(UsdLux.RectLight) or prim.IsA(UsdLux.SphereLight):
+                light = UsdLux.LightAPI(prim)
+                energy = (
+                    np.array(light.GetColorAttr().Get())
+                    * light.GetIntensityAttr().Get()
+                    * 2 ** light.GetExposureAttr().Get()
+                )
+                if prim.IsA(UsdLux.DomeLight):
+                    self.ambient += energy
+                else:
+                    if prim.IsA(UsdLux.RectLight):
+                        rect = UsdLux.RectLight(prim)
+                        energy *= rect.GetWidthAttr().Get() * rect.GetHeightAttr().Get() / math.pi
+                    self.lights.append([*matrix[3, :3], *energy])
+            if not prim.IsA(UsdGeom.Gprim) or UsdGeom.Imageable(prim).ComputePurpose() not in ("default", "render"):
+                continue
+            number = len(self.instances) + 1
+            item = prim
+            label = "unlabeled"
+            while item and not item.IsPseudoRoot():
+                attr = item.GetAttribute("a100sim:semanticLabel")
+                if attr and attr.Get():
+                    label = str(attr.Get())
+                    break
+                item = item.GetParent()
+            self.instances[str(number)] = {
+                "prim_path": str(prim.GetPath()),
+                "semantic_label": label,
+                "semantic_id": self.classes.setdefault(label, len(self.classes)),
+            }
+            parts.append(triangles(prim, matrix, number))
+        if not parts:
+            raise ValueError("The camera scene contains no supported visible geometry")
+        if not np.any(self.ambient) and not self.lights:
+            self.ambient[:] = 0.65
+        self.triangles, self.nodes = acceleration(np.concatenate(parts))
+        self.lights = np.ascontiguousarray(self.lights, dtype=np.float32).reshape(-1, 6)
+
+    def render(self, camera_path, image, size, spp, seed, annotations, *, yaw_degrees=0):
+        if camera_path not in self.cameras:
+            raise ValueError(f"Expected a perspective USD camera at {camera_path}")
+        matrix, tangent, clip = self.cameras[camera_path]
+        if yaw_degrees:
+            angle = math.radians(yaw_degrees)
+            cosine, sine = math.cos(angle), math.sin(angle)
+            rotation = np.array([[cosine, 0, -sine], [0, 1, 0], [sine, 0, cosine]])
+            matrix = matrix.copy()
+            matrix[:3, :3] = rotation @ matrix[:3, :3]
+        axes = matrix[:3, :3].copy()
+        axes /= np.linalg.norm(axes, axis=1)[:, None]
+        params = np.array(
+            [
+                *matrix[3, :3],
+                *axes[0],
+                *axes[1],
+                *-axes[2],
+                *self.ambient,
+                tangent,
+                *clip,
+                self.meters,
+            ],
+            np.float32,
+        )
+        pixels = np.empty((size, size, 8), np.float32)
+        ids = np.empty((size, size), np.int32)
+        lib = ct.CDLL(os.environ["TIANSHU_CAMERA_LIBRARY"])
+        render = lib.tianshu_render
+        ptr, integer = ct.c_void_p, ct.c_int
+        render.argtypes = [
+            integer,
+            ptr,
+            integer,
+            integer,
+            ct.c_uint,
+            ptr,
+            integer,
+            ptr,
+            integer,
+            ptr,
+            integer,
+            ptr,
+            ptr,
+            ptr,
+        ]
+        render.restype = ct.c_char_p
+        pci = ct.create_string_buffer(32)
+        error = render(
+            int(os.environ["ISAACSIM_GPU_INDEX"]),
+            params.ctypes.data,
+            size,
+            spp,
+            seed,
+            self.triangles.ctypes.data,
+            len(self.triangles),
+            self.nodes.ctypes.data,
+            len(self.nodes),
+            self.lights.ctypes.data,
+            len(self.lights),
+            pixels.ctypes.data,
+            ids.ctypes.data,
+            pci,
+        )
+        if error:
+            raise RuntimeError("COREX render failed: " + error.decode())
+        expected = os.environ.get("ISAACSIM_GPU_PCI", "").lower()[-12:]
+        if expected and pci.value.decode().lower()[-12:] != expected:
+            raise RuntimeError(f"COREX rendered on {pci.value.decode()}, expected PCI {expected}")
+        linear = np.maximum(pixels[:, :, :3], 0)
+        rgb = np.where(linear <= 0.0031308, 12.92 * linear, 1.055 * np.power(linear, 1 / 2.4) - 0.055)
+        Image.fromarray(np.rint(rgb.clip(0, 1) * 255).astype(np.uint8)).save(image, format="PNG")
+        result = {
+            "image": str(image),
+            "camera": camera_path,
+            "camera_world": matrix.T.tolist(),
+            "fov_degrees": math.degrees(2 * math.atan(tangent)),
+            "renderer": "COREX primary-ray",
+            "backend": "tianshu",
+            "render_backend": "tianshu",
+            "native_rtx": False,
+            "cpu_fallback": False,
+            "resolution": [size, size],
+            "spp": spp,
+            "size": size,
+            "requested_spp": spp,
+            "sampling": "COREX primary and shadow rays; geometry buffers use the pixel center",
+            "gpu_pci": pci.value.decode(),
+        }
+        if annotations:
+            lut = np.array([0] + [i["semantic_id"] for i in self.instances.values()], np.uint32)
+            arrays = {
+                "valid": ids != 0,
+                "instance_id": ids.astype(np.uint32),
+                "semantic_id": lut[ids],
+                "depth_m": pixels[:, :, 3],
+                "range_m": pixels[:, :, 4],
+                "normal_world": pixels[:, :, 5:],
+            }
+            metadata = {
+                "instances": self.instances,
+                "classes": {str(v): k for k, v in self.classes.items()},
+                "backend": "COREX primary-ray",
+                "render_backend": "tianshu",
+                "depth_unit": "meter",
+                "depth_convention": "camera-forward Z",
+                "normal_frame": "world",
+            }
+            result["annotations"] = write_primary_surfaces(Path(image).with_suffix(""), arrays, metadata)
+        return result

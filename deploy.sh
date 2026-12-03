@@ -22,6 +22,9 @@ export ISAACSIM_GRPC_PORT="${ISAACSIM_GRPC_PORT:-18500}"
 export ISAACSIM_STATE_ROOT="${ISAACSIM_STATE_ROOT:-$repo_dir/state}"
 printf 'GPU %s: %s -> %s backend (driver %s)\n' \
     "$ISAACSIM_GPU_INDEX" "$ISAACSIM_GPU_NAME" "$ISAACSIM_GPU_BACKEND" "$ISAACSIM_GPU_DRIVER"
+if [[ "$ISAACSIM_GPU_BACKEND" = tianshu ]]; then
+    exec bash "$repo_dir/tianshu/run.sh" "$action" "$@"
+fi
 if [[ "$ISAACSIM_GPU_BACKEND" = rtx ]]; then
     export ISAAC_GPU="$ISAACSIM_GPU_INDEX"
     export RTX4090_CONFIG_LOADED=1

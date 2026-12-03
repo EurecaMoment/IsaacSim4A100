@@ -117,6 +117,10 @@ async def serve(settings: Settings) -> None:
     if os.environ.get("A100SIM_SCENE_URL"):
         from a100sim.rpc.scenes import SceneBackend
         backend_type = SceneBackend
+    if os.environ.get("ISAACSIM_GPU_BACKEND") == "tianshu":
+        from tianshu.gateway import TianshuBackend
+        backend_type = TianshuBackend
+        settings = TianshuBackend.configure(settings)
     manager = JobManager(settings, backend_type(settings))
     certificate = (
         Path(os.environ["A100SIM_GRPC_TLS_CERT"]).read_bytes() if os.environ.get("A100SIM_GRPC_TLS_CERT") else b""

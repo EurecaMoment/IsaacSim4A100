@@ -133,6 +133,7 @@ class UnifiedService(rpc.simulation_pb2_grpc.SimulationServiceServicer):
                 "failed": sum(r["state"] == "FAILED" for r in records),
                 "artifacts_root": str(root / "downloads"), "artifacts_free_bytes": shutil.disk_usage(root).free,
                 "retention_seconds": self.manager.settings.retention_seconds,
+                **getattr(backend, "runtime_health", lambda value: {})(worker),
             })
 
     async def GetCapabilities(self, request, context):
@@ -140,7 +141,7 @@ class UnifiedService(rpc.simulation_pb2_grpc.SimulationServiceServicer):
             values = await self.manager.backend.describe()
             capabilities = [self._convert(item, native.Capability) for item in values]
             capabilities.append(native.Capability(
-                name="native_task_api", availability=native.AVAILABLE, scope="A100 typed simulation tasks"
+                name="native_task_api", availability=native.AVAILABLE, scope="Typed simulation tasks"
             ))
             upload = native.Capability(name="asset_upload", availability=native.AVAILABLE, scope="per file")
             upload.details.update({"max_upload_bytes": self.manager.settings.max_upload_bytes})
@@ -158,7 +159,7 @@ class UnifiedService(rpc.simulation_pb2_grpc.SimulationServiceServicer):
                 ))
             return native.Capabilities(
                 api_version=API_VERSION,
-                simulator_version=SIMULATOR_VERSION,
+                simulator_version=getattr(self.manager.backend, "runtime_version", SIMULATOR_VERSION),
                 native_rtx=False,
                 capabilities=capabilities,
                 queue_capacity=self.manager.settings.capacity,
@@ -168,7 +169,9 @@ class UnifiedService(rpc.simulation_pb2_grpc.SimulationServiceServicer):
 
     async def GetApiCatalog(self, request, context):
         async with self.handle_errors(context):
-            return self._convert(build_catalog(await self.manager.backend.describe()), native.ApiCatalog)
+            backend = self.manager.backend
+            catalog = getattr(backend, "catalog", build_catalog)(await backend.describe())
+            return self._convert(catalog, native.ApiCatalog)
 
     async def ListAssets(self, request, context):
         async with self.handle_errors(context):
@@ -198,7 +201,8 @@ class UnifiedService(rpc.simulation_pb2_grpc.SimulationServiceServicer):
                 feature = self._convert(request.native_feature, legacy.FeatureRequest)
                 identity = self._request_id(request.request_id, feature.request_id)
                 feature.request_id = identity
-                job = await self.manager.submit(resolve_feature(feature), snapshot_artifacts=True)
+                resolve = getattr(self.manager.backend, "resolve_feature", resolve_feature)
+                job = await self.manager.submit(resolve(feature), snapshot_artifacts=True)
             else:
                 raise ValueError("Exactly one simulation or native task is required")
             record = self._record(job.job_id)

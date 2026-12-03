@@ -1,0 +1,5 @@
+ovphysx==0.8.1.45833638316
+physx-usd-schemas==25.11.2.72696984
+usd-core==25.11
+numpy>=1.26,<2.3
+pillow>=10,<13

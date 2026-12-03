@@ -1,18 +1,22 @@
-# IssacSim4A100
+# IsaacSim4A100
 
-## main：4090 / A100 / A800 统一部署
+`tianshu` 分支增加了 Iluvatar TG-V200 OAM 的第三条部署路径。统一入口会调用 COREX 的
+`ixsmi` 选卡。天数后端使用 OpenUSD，独立刚体步进和相机渲染在 TG-V200 上执行，通用接触求解使用 CPU PhysX。
+安装、接口、实测范围与运行命令见 [天数部署说明](tianshu/README.md)。
 
-`main` 包含 A100 方案与 `4090` 分支，通过 [deploy.sh](deploy.sh) 自动识别所选显卡并启动对应后端。
-三种卡使用相同的场景输入、HTTP 客户端与任务状态约定，CUDA PhysX 始终在 GPU 上运行。
+## 统一部署
+
+[deploy.sh](deploy.sh) 识别显卡并启动对应后端。三个后端共享场景输入、HTTP 客户端及任务状态协议，作业回执记录实际物理设备。
 
 | 显卡 | 自动渲染路径 | 主要能力 |
 | --- | --- | --- |
 | GeForce RTX 4090 | 官方 RTX / Replicator | RGB、米制深度、语义标签、USD |
 | A100 / A800 | Mitsuba / Dr.Jit CUDA，关闭 Kit RTX | RGB、mesh / 自定义 Gaussian、USD、常驻批量快速路径 |
+| Iluvatar TG-V200 OAM | COREX `ivcore20` | 独立刚体 GPU 步进、通用 CPU PhysX、USD、RGB-D、语义和实例 ID、持久场景和预览 |
 
 ```bash
-GIT_LFS_SKIP_SMUDGE=1 git clone --branch main https://github.com/EurecaMoment/IssacSim4A100.git
-cd IssacSim4A100
+git clone --branch tianshu https://github.com/EurecaMoment/IsaacSim4A100.git
+cd IsaacSim4A100
 cp .env.example .env
 # 按下文设置运行时路径；默认自动选择已识别且显存占用最低的一张卡。
 bash deploy.sh detect
@@ -37,7 +41,7 @@ RTX 后端启动单个原生服务。Ctrl+C 会停止这次入口启动的服务
 python3 a100/examples/client.py a100/examples/cube.json --url http://127.0.0.1:8321 --wait-ms 0
 ```
 
-GPU 识别使用 `nvidia-smi` 的物理编号、UUID 和型号表。`ISAAC_GPU=auto` 选择已识别且显存占用最低的卡；
+NVIDIA 设备由 `nvidia-smi` 识别，天数 TG-V200 由 `ixsmi` 识别。`ISAAC_GPU=auto` 选择已识别且显存占用最低的卡；
 也可设置物理编号或完整 UUID，调度环境应指定已分配的卡。它不提供 GPU 资源预留。
 RTX / L4 / L40 / A10 / A16 / A40 型号进入 RTX 路径，A100/A800 进入 CUDA 路径；
 未知型号会明确报错，可由用户设置 `ISAACSIM_BACKEND=rtx|cuda`，不会自动转为 CPU。
@@ -170,8 +174,8 @@ unshare -Ur -m true
 适配服务不依赖官方示例的大型 LFS 资产，可先跳过这些下载：
 
 ```bash
-GIT_LFS_SKIP_SMUDGE=1 git clone --branch main https://github.com/EurecaMoment/IssacSim4A100.git
-cd IssacSim4A100/a100
+git clone --branch tianshu https://github.com/EurecaMoment/IsaacSim4A100.git
+cd IsaacSim4A100/a100
 uv python install 3.12
 cp .env.example .env
 ```

@@ -28,6 +28,14 @@ class PhysicsQueue(JobQueue):
     native_rtx = False
     close_physics_before_capture = False
 
+    @staticmethod
+    def new_stage():
+        import omni.usd
+
+        context = omni.usd.get_context()
+        context.new_stage()
+        return context.get_stage()
+
     def create_physics(self, stage: Any) -> Any:
         """Create the default A100 CUDA physics implementation."""
         from .app import Physics
@@ -238,13 +246,10 @@ class PhysicsQueue(JobQueue):
 
     def process(self, request, directory):
         import numpy as np
-        import omni.usd
         from pxr import Gf, Usd, UsdGeom, UsdPhysics, UsdLux, Vt, Sdf
 
         started = time.perf_counter()
-        context = omni.usd.get_context()
-        context.new_stage()
-        stage = context.get_stage()
+        stage = self.new_stage()
         UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
         UsdGeom.SetStageMetersPerUnit(stage, 1)
         stage.SetDefaultPrim(UsdGeom.Xform.Define(stage, "/World").GetPrim())

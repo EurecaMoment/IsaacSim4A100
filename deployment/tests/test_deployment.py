@@ -61,6 +61,19 @@ class GpuSelectionTests(unittest.TestCase):
         self.assertEqual((device["index"], device["uuid"], device["memory_used_mib"]), (3, "GPU-selected", 7))
         command.assert_called_once()
 
+    def test_corex_inventory_and_ambiguous_board_uuid(self) -> None:
+        rows = ("0, GPU-board, Iluvatar TG-V200 OAM, 4.3.0, 65536, 120, 00000000:27:00.0\n"
+                "4, GPU-board, Iluvatar TG-V200 OAM, 4.3.0, 65536, 6, 00000000:67:00.0\n")
+        with patch("deployment.detect_gpu.subprocess.run", return_value=subprocess.CompletedProcess([], 0, stdout=rows)):
+            devices = read_gpus("tianshu")
+        self.assertEqual(select_gpu(devices, "auto")["index"], 4)
+        self.assertEqual(select_gpu(devices, devices[1]["pci"])["backend"], "tianshu")
+        with self.assertRaisesRegex(ValueError, "multiple devices"):
+            select_gpu(devices, "GPU-board")
+        for backend in ("cuda", "rtx"):
+            with self.assertRaises(ValueError):
+                select_gpu(devices, "4", backend)
+
 
 @unittest.skipUnless(os.name == "posix", "Linux shell launchers are verified on the target machine")
 class LauncherTests(unittest.TestCase):

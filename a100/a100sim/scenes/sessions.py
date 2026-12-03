@@ -36,10 +36,14 @@ class Sessions:
         self._frozen_stage = None
         self._frozen_session = None
 
-    def execute(self, arguments: dict[str, Any], directory: Path) -> dict[str, Any]:
-        """Load an independent retained stage, execute one action and save state."""
+    @staticmethod
+    def stage_context():
         import omni.usd
 
+        return omni.usd.get_context()
+
+    def execute(self, arguments: dict[str, Any], directory: Path) -> dict[str, Any]:
+        """Load an independent retained stage, execute one action and save state."""
         values = dict(arguments)
         operation = values.pop("operation")
         identity = values.pop("session_id", None)
@@ -51,7 +55,7 @@ class Sessions:
             home = self.root / identity
             home.mkdir()
             metadata = {"session_id": identity, "physics_tick": 0, "dt": 1 / 60, "state": "open", "observation": None}
-            context = omni.usd.get_context()
+            context = self.stage_context()
             context.new_stage()
             stage = context.get_stage()
             UsdGeom.SetStageMetersPerUnit(stage, 1)
@@ -66,7 +70,7 @@ class Sessions:
                 validate_capture_state(metadata, values)
             elif metadata["state"] != "open" and operation != "scene.close":
                 raise ValueError("The retained scene session is closed")
-            context = omni.usd.get_context()
+            context = self.stage_context()
             retained_path = home / "stage.usdc"
             stage = context.get_stage() if frozen_capture and identity == self._frozen_session else None
             if (
@@ -239,7 +243,7 @@ class Sessions:
                 "physics_tick": metadata["physics_tick"],
                 "dt": dt,
                 "device": str(physics.view.device),
-                "cpu_fallback": False,
+                "cpu_fallback": str(physics.view.device) == "cpu",
             }
             persist(directory / "physics.json", metadata["observation"])
             result = {**metadata["observation"], "steps": steps, "report": str(directory / "physics.json")}
