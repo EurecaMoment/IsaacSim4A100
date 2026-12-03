@@ -263,9 +263,9 @@ class UnifiedService(rpc.simulation_pb2_grpc.SimulationServiceServicer):
             try:
                 with Path(item["path"]).open("rb") as stream:
                     stream.seek(offset)
-                    chunk_size = request.chunk_bytes or 256 * 1024
-                    if not 1 <= chunk_size <= 1024 * 1024:
-                        raise ValueError("Chunk size must be 1 byte–1 MiB")
+                    # Match the unified protocol's RTX implementation. The requested size is
+                    # a hint; BenchForge defaults to 2 MiB and accepts smaller chunks.
+                    chunk_size = min(request.chunk_bytes or 256 * 1024, 1024 * 1024)
                     while block := await asyncio.to_thread(stream.read, chunk_size):
                         yield pb.DownloadChunk(offset=offset, data=block)
                         offset += len(block)
