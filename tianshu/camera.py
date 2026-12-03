@@ -25,7 +25,7 @@ NODE = np.dtype([("lo", "<f4", 3), ("hi", "<f4", 3), ("first", "<i4"), ("count",
 
 
 def path_bounces():
-    value = int(os.environ.get("TIANSHU_PATH_BOUNCES", "4"))
+    value = int(os.environ.get("TIANSHU_PATH_BOUNCES", "32"))
     if not 0 <= value <= 32:
         raise ValueError("TIANSHU_PATH_BOUNCES must be between 0 and 32")
     return value

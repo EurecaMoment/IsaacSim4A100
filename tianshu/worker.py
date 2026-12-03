@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 
+from a100sim import MAX_IMAGE_SIZE, MAX_SAMPLES_PER_PIXEL
 from a100sim.network import require_loopback
 from a100sim.physics_service import PhysicsQueue
 from a100sim.scenes.capture_cameras import capture_camera_views, validate_capture_state
@@ -30,6 +31,9 @@ class Simulation(PhysicsQueue):
         return ScenePhysics(stage)
 
     def prepare(self, value):
+        if isinstance(value, dict) and isinstance(value.get("render"), dict):
+            render = {"size": MAX_IMAGE_SIZE, "spp": MAX_SAMPLES_PER_PIXEL, **value["render"]}
+            value = {**value, "render": render}
         request = super().prepare(value)
         if request["render"] and request["render"]["kind"] != "mesh":
             raise ValueError("The COREX camera supports mesh and primitive geometry")
@@ -109,8 +113,8 @@ class RetainedSessions(Sessions):
     def scene_capture(self, stage, metadata, values, directory):
         if set(values) - {"cameras", "camera_views", "size", "spp", "annotations"}:
             raise ValueError("Unsupported capture fields")
-        size = integer(values.get("size", 768), "size", 64, 2048)
-        spp = integer(values.get("spp", 32), "spp", 1, 1024)
+        size = integer(values.get("size", MAX_IMAGE_SIZE), "size", 64, MAX_IMAGE_SIZE)
+        spp = integer(values.get("spp", MAX_SAMPLES_PER_PIXEL), "spp", 1, MAX_SAMPLES_PER_PIXEL)
         validate_capture_state(metadata, values)
         validate_retained_poses(stage, metadata["observation"]["bodies"])
         frames = []
