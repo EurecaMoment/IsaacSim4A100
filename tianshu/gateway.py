@@ -33,7 +33,7 @@ class TianshuBackend(SceneBackend):
     def runtime_health(worker):
         return {
             "engine": "tianshu",
-            "renderer": "COREX primary-ray",
+            "renderer": worker.get("renderer", ""),
             "render_backend": "tianshu",
             "isaac_sim": TianshuBackend.runtime_version,
             "native_rtx": False,

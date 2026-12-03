@@ -14,7 +14,7 @@ from a100sim.scenes.service import SceneQueue
 from a100sim.scenes.sessions import Sessions
 from a100sim.service_queue import integer, persist, start_http
 from pxr import Usd
-from tianshu.camera import CameraScene
+from tianshu.camera import CameraScene, path_bounces, renderer_name
 from tianshu.physics import CorexPrimitives, ScenePhysics
 
 RUNTIME = "OVPhysX / OpenUSD / Iluvatar COREX"
@@ -140,7 +140,7 @@ def main():
         physics_device="cpu" if scene_mode else "per job",
         render_backend="tianshu",
         render_variant="tianshu",
-        renderer="COREX primary-ray",
+        renderer=renderer_name(path_bounces()),
         render_device="COREX",
         native_kit=False,
         isaac_sim=RUNTIME,

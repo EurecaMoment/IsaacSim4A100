@@ -24,6 +24,17 @@ TRIANGLE = np.dtype(
 NODE = np.dtype([("lo", "<f4", 3), ("hi", "<f4", 3), ("first", "<i4"), ("count", "<i4"), ("right", "<i4")])
 
 
+def path_bounces():
+    value = int(os.environ.get("TIANSHU_PATH_BOUNCES", "4"))
+    if not 0 <= value <= 32:
+        raise ValueError("TIANSHU_PATH_BOUNCES must be between 0 and 32")
+    return value
+
+
+def renderer_name(bounces):
+    return "COREX path tracing" if bounces else "COREX primary-ray"
+
+
 def topology(prim):
     if prim.IsA(UsdGeom.Cube):
         points = np.array(
@@ -161,12 +172,17 @@ class CameraScene:
                     self.ambient += energy
                 elif prim.IsA(UsdLux.DistantLight):
                     # A USD distant light emits along its local -Z axis.
-                    self.lights.append([*(matrix[2, :3] / np.linalg.norm(matrix[2, :3])), *energy, 1])
+                    self.lights.append([*(matrix[2, :3] / np.linalg.norm(matrix[2, :3])), *energy, *([0] * 6), 1])
                 else:
                     if prim.IsA(UsdLux.RectLight):
                         rect = UsdLux.RectLight(prim)
-                        energy *= rect.GetWidthAttr().Get() * rect.GetHeightAttr().Get() / math.pi
-                    self.lights.append([*matrix[3, :3], *energy, 0])
+                        edge_u = matrix[0, :3] * rect.GetWidthAttr().Get()
+                        edge_v = matrix[1, :3] * rect.GetHeightAttr().Get()
+                        area = np.linalg.norm(np.cross(edge_u, edge_v))
+                        if area > 0:
+                            self.lights.append([*matrix[3, :3], *(energy * area), *edge_u, *edge_v, 2])
+                    else:
+                        self.lights.append([*matrix[3, :3], *energy, *([0] * 6), 0])
             if not prim.IsA(UsdGeom.Gprim) or UsdGeom.Imageable(prim).ComputePurpose() not in ("default", "render"):
                 continue
             number = len(self.instances) + 1
@@ -189,9 +205,9 @@ class CameraScene:
         if not np.any(self.ambient) and not self.lights:
             self.ambient[:] = 0.65
         self.triangles, self.nodes = acceleration(np.concatenate(parts))
-        self.lights = np.ascontiguousarray(self.lights, dtype=np.float32).reshape(-1, 7)
+        self.lights = np.ascontiguousarray(self.lights, dtype=np.float32).reshape(-1, 13)
 
-    def render(self, camera_path, image, size, spp, seed, annotations, *, yaw_degrees=0):
+    def render(self, camera_path, image, size, spp, seed, annotations, *, yaw_degrees=0, bounces=None):
         if camera_path not in self.cameras:
             raise ValueError(f"Expected a perspective USD camera at {camera_path}")
         matrix, tangent, clip = self.cameras[camera_path]
@@ -219,11 +235,13 @@ class CameraScene:
         pixels = np.empty((size, size, 8), np.float32)
         ids = np.empty((size, size), np.int32)
         lib = ct.CDLL(os.environ["TIANSHU_CAMERA_LIBRARY"])
-        render = lib.tianshu_render_v2
+        bounces = path_bounces() if bounces is None else bounces
+        render = lib.tianshu_render_v4
         ptr, integer = ct.c_void_p, ct.c_int
         render.argtypes = [
             integer,
             ptr,
+            integer,
             integer,
             integer,
             ct.c_uint,
@@ -244,6 +262,7 @@ class CameraScene:
             params.ctypes.data,
             size,
             spp,
+            bounces,
             seed,
             self.triangles.ctypes.data,
             len(self.triangles),
@@ -268,7 +287,7 @@ class CameraScene:
             "camera": camera_path,
             "camera_world": matrix.T.tolist(),
             "fov_degrees": math.degrees(2 * math.atan(tangent)),
-            "renderer": "COREX primary-ray",
+            "renderer": renderer_name(bounces),
             "backend": "tianshu",
             "render_backend": "tianshu",
             "native_rtx": False,
@@ -277,7 +296,12 @@ class CameraScene:
             "spp": spp,
             "size": size,
             "requested_spp": spp,
-            "sampling": "COREX primary and shadow rays; geometry buffers use the pixel center",
+            "path_bounces": bounces,
+            "sampling": (
+                f"COREX GGX and diffuse Monte Carlo paths, up to {bounces} indirect bounces; pixel-center geometry buffers"
+                if bounces
+                else "COREX direct lighting; pixel-center geometry buffers"
+            ),
             "gpu_pci": pci.value.decode(),
         }
         if annotations:
@@ -293,7 +317,7 @@ class CameraScene:
             metadata = {
                 "instances": self.instances,
                 "classes": {str(v): k for k, v in self.classes.items()},
-                "backend": "COREX primary-ray",
+                "backend": renderer_name(bounces),
                 "render_backend": "tianshu",
                 "depth_unit": "meter",
                 "depth_convention": "camera-forward Z",

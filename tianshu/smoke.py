@@ -85,6 +85,36 @@ def check_direct_materials(directory):
     return differences
 
 
+def check_indirect_light(directory):
+    # Seen from the front, this wall is in grazing light. Only light bounced off
+    # the illuminated red floor can produce a red signal on its center.
+    stage = Usd.Stage.CreateInMemory()
+    for name, center, scale, color in (
+        ("Wall", (0, 0, 1), (4, 0.04, 2), (0.7, 0.7, 0.7)),
+        ("Floor", (0, -2, -0.02), (5, 5, 0.04), (0.8, 0.03, 0.03)),
+    ):
+        shape = UsdGeom.Cube.Define(stage, "/" + name)
+        shape.GetSizeAttr().Set(1.0)
+        shape.AddTranslateOp().Set(center)
+        shape.AddScaleOp().Set(scale)
+        author_material(shape, {"base_color": list(color), "roughness": 0.9, "metallic": 0.0})
+    sun = UsdLux.DistantLight.Define(stage, "/Sun")
+    sun.GetIntensityAttr().Set(2)
+    camera = UsdGeom.Camera.Define(stage, "/Camera")
+    eye, target, up = Gf.Vec3d(0, -3, 1), Gf.Vec3d(0, 0, 0.65), Gf.Vec3d(0, 0, 1)
+    camera.AddTransformOp().Set(Gf.Matrix4d().SetLookAt(eye, target, up).GetInverse())
+    scene = CameraScene(stage)
+    signal = {}
+    for name, bounces in (("direct", 0), ("path", 4)):
+        path = directory / f"indirect-light-{name}.png"
+        scene.render("/Camera", path, 96, 128, 42, False, bounces=bounces)
+        with Image.open(path) as image:
+            signal[name] = np.asarray(image, dtype=np.float32)[42:54, 42:54].mean(axis=(0, 1)).tolist()
+    if max(signal["direct"]) > 1 or signal["path"][0] < max(12, 1.5 * signal["path"][1]):
+        raise RuntimeError(f"Indirect illumination did not transfer the floor color to the wall: {signal}")
+    return signal
+
+
 def check_stack(queue, directory):
     bodies = [
         {"id": f"level_{i}", "shape": "cube", "size": [0.2] * 3, "position": [0, 0, 0.14 + 0.22 * i], "mass": 1}
@@ -158,6 +188,7 @@ def main():
                 else None,
                 "semantic_labels": labels,
                 "material_mean_rgb_differences": check_direct_materials(directory),
+                "indirect_wall_rgb": check_indirect_light(directory),
                 "centered_stack": check_stack(queue, directory),
                 "image": final["image"],
             },

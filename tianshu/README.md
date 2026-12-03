@@ -42,9 +42,13 @@ bash deploy.sh serve-grpc
 | --- | --- |
 | 天数原生刚体 | TG-V200 求解独立球体、轴对齐方块的竖直下落与地面接触，以及水平投影完全重合的方块堆叠。方块从静止开始，可有间距、不同高度或静止底座，接触采用零恢复系数。多个堆叠列在卡上并行。错位、倾斜、初始穿透、一般碰撞、关节和持久 USD 会话使用 CPU PhysX。严格真卡模式 `TIANSHU_PHYSICS=corex` 会拒绝超出原生范围的通用作业。 |
 | 通用物理 | NVIDIA OVPhysX 读取 OpenUSD，CPU 求解重力、物体间碰撞和刚体位姿，支持几何体以及已有 mesh.npz 的凸包碰撞。持久场景使用这一路径。`TIANSHU_PHYSICS=physx` 对通用接口强制使用 PhysX。`simulation.json` 返回实际的 `physics_device` 和 `physics_backend`。 |
-| 相机与材质 | TG-V200 原生 COREX 主射线与阴影射线。支持透视相机、立方体、球体、胶囊体、圆柱、圆锥、静态拓扑的多边形网格和顶点色。方向光、点光和矩形光支持 PreviewSurface 金属度与粗糙度的 GGX 直接光照。矩形光按中心光源近似，穹顶光提供漫反射环境光。输出 RGB、米制轴向深度和距离、世界法线、实例 ID 和语义 ID。 |
+| 相机与材质 | TG-V200 执行蒙特卡洛路径追踪，默认最多 4 次间接反弹，支持 GGX 金属度、粗糙度、漫反射、矩形面积光软阴影、方向光、点光和常量穹顶光。透视相机可捕获球体、方块、胶囊、圆柱、圆锥、静态多边形网格和顶点色。像素中心射线独立生成米制深度和距离、世界法线、实例 ID 和语义 ID。 |
 | 接口边界 | 全量 NVIDIA Kit、CUDA GPU PhysX、原生 RTX 相机、RTX LiDAR、MDL 路径追踪、Gaussian、Replicator 和 Isaac Lab 训练均不在此后端提供的能力中。gRPC 的可用操作按本后端独立报告。 |
 
 `smoke` 让立方体和球体在重力下落到地面，分别读取两个时刻的位姿，检查静止高度、
 两种物体的有效深度像素以及导出 USD 的位姿。输出目录为
 `$ISAACSIM_STATE_ROOT/tianshu/<hostname>/gpu-<index>/smoke`。日志中的 `gpu_pci` 来自实际提交渲染内核的设备。
+
+启动前通过 `TIANSHU_PATH_BOUNCES` 可指定最多 1–32 次间接反弹。设为 0 可复现直接光照模式。
+全尺寸渲染使用请求里的 `render.size`、`render.spp`；gRPC Health 返回部署的分辨率和采样上限。
+验收场景中，红色地面反射太阳光，照亮未受阳光直射的白墙。验收记录分别返回直接光与间接光的墙面 RGB。

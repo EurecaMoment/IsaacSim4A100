@@ -1,4 +1,4 @@
-// Primary-ray RGB and geometry buffers for COREX. Coordinates are USD world units.
+// Monte Carlo path tracing and primary-surface geometry buffers on COREX.
 #include <cuda_runtime.h>
 #include <cmath>
 #include <cstdio>
@@ -7,12 +7,12 @@ namespace {
 struct Vec { float x, y, z; };
 struct Triangle { Vec a, b, c, color_a, color_b, color_c; int instance; Vec metallic, roughness; };
 struct Node { Vec lo, hi; int first, count, right; };
-struct Light { Vec position, radiance; float distant; };
+struct Light { Vec position, radiance, edge_u, edge_v; float kind; };
 struct Camera {
     Vec origin, right, up, forward, ambient;
     float tangent, near_clip, far_clip, meters;
 };
-static_assert(sizeof(Triangle) == 100 && sizeof(Node) == 36 && sizeof(Camera) == 76 && sizeof(Light) == 28, "Unexpected COREX ABI");
+static_assert(sizeof(Triangle) == 100 && sizeof(Node) == 36 && sizeof(Camera) == 76 && sizeof(Light) == 52, "Unexpected COREX ABI");
 
 __device__ Vec add(Vec a, Vec b) { return {a.x+b.x,a.y+b.y,a.z+b.z}; }
 __device__ Vec sub(Vec a, Vec b) { return {a.x-b.x,a.y-b.y,a.z-b.z}; }
@@ -77,11 +77,49 @@ __device__ unsigned hash32(unsigned x) {
     x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; return x^(x>>16);
 }
 __device__ float unit_random(unsigned x) { return (hash32(x)>>8)*(1.0f/16777216.0f); }
+__device__ float next_random(unsigned &state) {
+    state += 0x9e3779b9u;
+    return unit_random(state);
+}
+__device__ Vec hemisphere(Vec n,float cos_theta,float phi) {
+    const Vec axis=fabsf(n.z)<0.999f ? Vec{0,0,1} : Vec{1,0,0};
+    Vec tangent=unit(cross(axis,n)),bitangent=cross(n,tangent);
+    const float sin_theta=sqrtf(fmaxf(0.f,1-cos_theta*cos_theta));
+    float s,c;
+    sincosf(phi,&s,&c);
+    return add(mul(n,cos_theta),add(mul(tangent,sin_theta*c),mul(bitangent,sin_theta*s)));
+}
+// Sample both terms of the same metallic/roughness BRDF used for direct lighting.
+// The mixture PDF also accounts for specular samples from dielectric surfaces.
+__device__ bool sample_surface(Vec base,float metal,float rough,Vec n,Vec view,
+                               unsigned &state,Vec &direction,Vec &weight) {
+    const float inv_pi=0.31830988618f;
+    const float probability=0.25f+0.5f*metal;
+    const float alpha=fmaxf(rough*rough,.0025f),a2=alpha*alpha;
+    const float u=next_random(state),phi=6.28318530718f*next_random(state);
+    if(next_random(state)<probability) {
+        const Vec h=hemisphere(n,sqrtf((1-u)/(1+(a2-1)*u)),phi);
+        const float vh=dot(view,h);
+        if(vh<=0) return false;
+        direction=unit(sub(mul(h,2*vh),view));
+    } else {
+        direction=hemisphere(n,sqrtf(1-u),phi);
+    }
+    const float nl=dot(n,direction);
+    if(nl<=0) return false;
+    const Vec h=unit(add(direction,view));
+    const float nh=fmaxf(dot(n,h),0.f),vh=fmaxf(dot(view,h),1.e-8f);
+    const float denom=nh*nh*(a2-1)+1;
+    const float spec_pdf=a2*inv_pi*nh/(4*vh*denom*denom);
+    const float mixture=(1-probability)*nl*inv_pi+probability*spec_pdf;
+    weight=mul(direct_brdf(base,metal,rough,n,view,direction),nl/fmaxf(mixture,1.e-12f));
+    return true;
+}
 __device__ Vec ray(Camera c,int x,int y,int size,float dx,float dy) {
     return add(c.forward,add(mul(c.right,((x+dx)*2/size-1)*c.tangent),
                              mul(c.up,(1-(y+dy)*2/size)*c.tangent)));
 }
-__global__ void render(Camera c,int size,int spp,unsigned seed,const Node *nodes,const Triangle *tris,
+__global__ void render(Camera c,int size,int spp,int bounces,unsigned seed,const Node *nodes,const Triangle *tris,
                        const Light *lights,int nlights, float *pixels, int *instances) {
     const int pixel=blockIdx.x*blockDim.x+threadIdx.x;
     if (pixel>=size*size) return;
@@ -90,39 +128,72 @@ __global__ void render(Camera c,int size,int spp,unsigned seed,const Node *nodes
     Vec rgb={0,0,0};
     for (int sample=0;sample<spp;++sample) {
         unsigned sequence=seed^(unsigned(pixel)*0x9e3779b9u+unsigned(sample)*0x85ebca6bu);
-        const Vec d=ray(c,x,y,size,sample?unit_random(sequence):.5f,sample?unit_random(sequence+1):.5f);
-        const Hit h=trace(c.origin,d,c.near_clip,c.far_clip,nodes,tris);
-        Vec color={.025f,.03f,.04f}, normal={0,0,0};
-        if (h.triangle>=0) {
+        Vec d=ray(c,x,y,size,sample?unit_random(sequence):.5f,sample?unit_random(sequence+1):.5f);
+        Vec origin=c.origin,throughput={1,1,1},color={0,0,0};
+        for(int bounce=0;bounce<=bounces;++bounce) {
+            const Hit h=trace(origin,d,bounce?1.e-4f:c.near_clip,bounce?1.e30f:c.far_clip,nodes,tris);
+            if (h.triangle<0) {
+                // The primary backplate is independent of the authored dome irradiance.
+                Vec background=bounce ? c.ambient : Vec{.025f,.03f,.04f};
+                color=add(color,multiply(throughput,background));
+                if(!bounce && !sample) {
+                    for(int i=3;i<8;++i) out[i]=0;
+                    instances[pixel]=0;
+                }
+                break;
+            }
             const Triangle &tri=tris[h.triangle];
-            Vec position=add(c.origin,mul(d,h.t));
-            normal=unit(cross(sub(tri.b,tri.a),sub(tri.c,tri.a)));
+            Vec position=add(origin,mul(d,h.t));
+            Vec normal=unit(cross(sub(tri.b,tri.a),sub(tri.c,tri.a)));
             if (dot(normal,d)>0) normal=mul(normal,-1);
+            if(!bounce && !sample) {
+                out[3]=h.t*c.meters;
+                out[4]=h.t*sqrtf(dot(d,d))*c.meters;
+                out[5]=normal.x;out[6]=normal.y;out[7]=normal.z;
+                instances[pixel]=tri.instance;
+            }
             const Vec weights={1-h.u-h.v,h.u,h.v};
             const Vec base=add(mul(tri.color_a,weights.x),add(mul(tri.color_b,weights.y),mul(tri.color_c,weights.z)));
             const float metallic=dot(weights,tri.metallic), roughness=dot(weights,tri.roughness);
             const Vec view=unit(mul(d,-1.f));
-            color=mul(multiply(base,c.ambient),1.f-metallic);
+            Vec incoming={0,0,0};
+            if(!bounces) incoming=mul(multiply(base,c.ambient),1.f-metallic);
             for (int j=0;j<nlights;++j) {
                 const Light &lamp=lights[j];
-                Vec toward=lamp.distant ? lamp.position : sub(lamp.position,position);
+                const bool distant=lamp.kind==1.f;
+                Vec emitter=lamp.position;
+                if(bounces && lamp.kind==2.f) {
+                    const float u=next_random(sequence)-.5f;
+                    const float v=next_random(sequence)-.5f;
+                    emitter=add(emitter,add(mul(lamp.edge_u,u),mul(lamp.edge_v,v)));
+                }
+                Vec toward=distant ? emitter : sub(emitter,position);
                 float dist2=fmaxf(dot(toward,toward),1.e-8f);
                 float distance=sqrtf(dist2);
                 Vec direction=mul(toward,1/distance);
                 float cosine=fmaxf(dot(normal,direction),0.f);
-                float end=lamp.distant ? 1.e30f : distance-1.e-4f;
+                float end=distant ? 1.e30f : distance-1.e-4f;
+                if(bounces && lamp.kind==2.f) {
+                    // USD rectangles emit along local -Z; area is folded into radiance on the host.
+                    cosine*=fmaxf(dot(unit(cross(lamp.edge_u,lamp.edge_v)),direction),0.f);
+                }
+                if(!bounces && lamp.kind==2.f) cosine*=0.31830988618f;
                 if (cosine>0 && trace(add(position,mul(normal,1.e-4f)),direction,1.e-4f,end,nodes,tris).triangle<0) {
                     const Vec brdf=direct_brdf(base,metallic,roughness,normal,view,direction);
-                    color=add(color,mul(multiply(brdf,lamp.radiance),cosine/(lamp.distant ? 1.f : dist2)));
+                    incoming=add(incoming,mul(multiply(brdf,lamp.radiance),cosine/(distant ? 1.f : dist2)));
                 }
             }
-        }
-        if (sample==0) {
-            bool valid=h.triangle>=0;
-            out[3]=valid ? h.t*c.meters : 0;
-            out[4]=valid ? h.t*sqrtf(dot(d,d))*c.meters : 0;
-            out[5]=normal.x; out[6]=normal.y; out[7]=normal.z;
-            instances[pixel]=valid ? tris[h.triangle].instance : 0;
+            color=add(color,multiply(throughput,incoming));
+            if(bounce==bounces) break;
+            Vec weight;
+            if(!sample_surface(base,metallic,roughness,normal,view,sequence,d,weight)) break;
+            throughput=multiply(throughput,weight);
+            if(bounce>=2) {
+                const float survive=fminf(.95f,fmaxf(throughput.x,fmaxf(throughput.y,throughput.z)));
+                if(next_random(sequence)>=survive) break;
+                throughput=mul(throughput,1/survive);
+            }
+            origin=add(position,mul(normal,1.e-4f));
         }
         rgb=add(rgb,color);
     }
@@ -139,7 +210,7 @@ struct Buffer {
 };
 }
 
-extern "C" const char *tianshu_render_v2(int gpu,const Camera *c,int size,int spp,unsigned seed,
+extern "C" const char *tianshu_render_v4(int gpu,const Camera *c,int size,int spp,int bounces,unsigned seed,
         const Triangle *tris,int ntris,const Node *nodes,int nnodes,const Light *lights,int nlights,
         float *out,int *ids,char *pci) {
     Buffer triangles,tree,lamps,image,labels;
@@ -152,7 +223,7 @@ extern "C" const char *tianshu_render_v2(int gpu,const Camera *c,int size,int sp
     if(nlights) { CHECK(lamps.allocate(sizeof(Light)*nlights,lights)); }
     CHECK(image.allocate(n*8*sizeof(float)));
     CHECK(labels.allocate(n*sizeof(int)));
-    render<<<(n+127)/128,128>>>(*c,size,spp,seed,(const Node *)tree.ptr,(const Triangle *)triangles.ptr,
+    render<<<(n+127)/128,128>>>(*c,size,spp,bounces,seed,(const Node *)tree.ptr,(const Triangle *)triangles.ptr,
         (const Light *)lamps.ptr,nlights,(float *)image.ptr,(int *)labels.ptr);
     CHECK(cudaGetLastError());
     CHECK(cudaDeviceSynchronize());
