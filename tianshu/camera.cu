@@ -5,14 +5,14 @@
 
 namespace {
 struct Vec { float x, y, z; };
-struct Triangle { Vec a, b, c, color_a, color_b, color_c; int instance; };
+struct Triangle { Vec a, b, c, color_a, color_b, color_c; int instance; Vec metallic, roughness; };
 struct Node { Vec lo, hi; int first, count, right; };
-struct Light { Vec position, radiance; };
+struct Light { Vec position, radiance; float distant; };
 struct Camera {
     Vec origin, right, up, forward, ambient;
     float tangent, near_clip, far_clip, meters;
 };
-static_assert(sizeof(Triangle) == 76 && sizeof(Node) == 36 && sizeof(Camera) == 76, "Unexpected COREX ABI");
+static_assert(sizeof(Triangle) == 100 && sizeof(Node) == 36 && sizeof(Camera) == 76 && sizeof(Light) == 28, "Unexpected COREX ABI");
 
 __device__ Vec add(Vec a, Vec b) { return {a.x+b.x,a.y+b.y,a.z+b.z}; }
 __device__ Vec sub(Vec a, Vec b) { return {a.x-b.x,a.y-b.y,a.z-b.z}; }
@@ -20,6 +20,24 @@ __device__ Vec mul(Vec a, float f) { return {a.x*f,a.y*f,a.z*f}; }
 __device__ float dot(Vec a,Vec b) { return a.x*b.x+a.y*b.y+a.z*b.z; }
 __device__ Vec cross(Vec a,Vec b) { return {a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x}; }
 __device__ Vec unit(Vec a) { return mul(a,rsqrtf(fmaxf(dot(a,a),1.e-30f))); }
+__device__ Vec multiply(Vec a, Vec b) { return {a.x*b.x, a.y*b.y, a.z*b.z}; }
+
+__device__ Vec direct_brdf(Vec base, float metal, float rough, Vec normal, Vec view, Vec light) {
+    const float inv_pi=0.31830988618f;
+    const Vec white={1,1,1};
+    const Vec half_vector=unit(add(view,light));
+    const float nv=fmaxf(dot(normal,view),1.e-5f), nl=fmaxf(dot(normal,light),1.e-5f);
+    const float nh=fmaxf(dot(normal,half_vector),0.f), vh=fmaxf(dot(view,half_vector),0.f);
+    // GGX with height-correlated Smith masking and Schlick Fresnel.
+    const float alpha=fmaxf(rough*rough,0.0025f), a2=alpha*alpha;
+    const float denom=nh*nh*(a2-1.f)+1.f;
+    const float distribution=inv_pi*a2/(denom*denom);
+    const float visibility=0.5f/(nl*sqrtf(nv*nv*(1.f-a2)+a2) + nv*sqrtf(nl*nl*(1.f-a2)+a2));
+    const Vec f0=add(mul(white,0.04f*(1.f-metal)),mul(base,metal));
+    const Vec fresnel=add(f0,mul(sub(white,f0),powf(1.f-vh,5.f)));
+    const Vec diffuse=mul(multiply(sub(white,fresnel),base), inv_pi*(1.f-metal));
+    return add(diffuse,mul(fresnel,distribution*visibility));
+}
 __device__ bool slab(float origin,float dir,float low,float high,float &near,float &far) {
     if (fabsf(dir)<1.e-15f) return origin>=low && origin<=high;
     float a=(low-origin)/dir,b=(high-origin)/dir;
@@ -80,18 +98,24 @@ __global__ void render(Camera c,int size,int spp,unsigned seed,const Node *nodes
             Vec position=add(c.origin,mul(d,h.t));
             normal=unit(cross(sub(tri.b,tri.a),sub(tri.c,tri.a)));
             if (dot(normal,d)>0) normal=mul(normal,-1);
-            Vec light=c.ambient;
+            const Vec weights={1-h.u-h.v,h.u,h.v};
+            const Vec base=add(mul(tri.color_a,weights.x),add(mul(tri.color_b,weights.y),mul(tri.color_c,weights.z)));
+            const float metallic=dot(weights,tri.metallic), roughness=dot(weights,tri.roughness);
+            const Vec view=unit(mul(d,-1.f));
+            color=mul(multiply(base,c.ambient),1.f-metallic);
             for (int j=0;j<nlights;++j) {
-                Vec toward=sub(lights[j].position,position);
+                const Light &lamp=lights[j];
+                Vec toward=lamp.distant ? lamp.position : sub(lamp.position,position);
                 float dist2=fmaxf(dot(toward,toward),1.e-8f);
                 float distance=sqrtf(dist2);
                 Vec direction=mul(toward,1/distance);
                 float cosine=fmaxf(dot(normal,direction),0.f);
-                if (cosine>0 && trace(add(position,mul(normal,1.e-4f)),direction,1.e-4f,distance-1.e-4f,nodes,tris).triangle<0)
-                    light=add(light,mul(lights[j].radiance,cosine/dist2));
+                float end=lamp.distant ? 1.e30f : distance-1.e-4f;
+                if (cosine>0 && trace(add(position,mul(normal,1.e-4f)),direction,1.e-4f,end,nodes,tris).triangle<0) {
+                    const Vec brdf=direct_brdf(base,metallic,roughness,normal,view,direction);
+                    color=add(color,mul(multiply(brdf,lamp.radiance),cosine/(lamp.distant ? 1.f : dist2)));
+                }
             }
-            Vec base=add(mul(tri.color_a,1-h.u-h.v),add(mul(tri.color_b,h.u),mul(tri.color_c,h.v)));
-            color={base.x*light.x,base.y*light.y,base.z*light.z};
         }
         if (sample==0) {
             bool valid=h.triangle>=0;
@@ -115,7 +139,7 @@ struct Buffer {
 };
 }
 
-extern "C" const char *tianshu_render(int gpu,const Camera *c,int size,int spp,unsigned seed,
+extern "C" const char *tianshu_render_v2(int gpu,const Camera *c,int size,int spp,unsigned seed,
         const Triangle *tris,int ntris,const Node *nodes,int nnodes,const Light *lights,int nlights,
         float *out,int *ids,char *pci) {
     Buffer triangles,tree,lamps,image,labels;

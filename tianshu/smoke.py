@@ -6,11 +6,12 @@ import os
 from pathlib import Path
 
 import numpy as np
+from a100sim.materials import author_material
 from PIL import Image
-from pxr import Gf, Usd, UsdGeom, UsdPhysics
-
-from tianshu.worker import RUNTIME, Simulation
+from pxr import Gf, Usd, UsdGeom, UsdLux, UsdPhysics, UsdShade
+from tianshu.camera import CameraScene
 from tianshu.physics import ScenePhysics
+from tianshu.worker import RUNTIME, Simulation
 
 
 def check_articulation():
@@ -57,6 +58,33 @@ def check_articulation():
     return samples
 
 
+def check_direct_materials(directory):
+    stage = Usd.Stage.CreateInMemory()
+    sphere = UsdGeom.Sphere.Define(stage, "/Sphere")
+    author_material(sphere, {"base_color": [0.45, 0.22, 0.10], "roughness": 0.85, "metallic": 0.0})
+    shader = UsdShade.Shader.Get(stage, "/Sphere/Material/Surface")
+    camera = UsdGeom.Camera.Define(stage, "/Camera")
+    camera.AddTranslateOp().Set((0, 0, 4))
+    light = UsdLux.DistantLight.Define(stage, "/Sun")
+    light.AddRotateYOp().Set(25)
+    light.GetIntensityAttr().Set(1.0)
+    images = {}
+    for name, roughness, metallic in (("rough", 0.85, 0), ("glossy", 0.18, 0), ("metal", 0.18, 1)):
+        shader.GetInput("roughness").Set(roughness)
+        shader.GetInput("metallic").Set(metallic)
+        path = directory / ("material-" + name + ".png")
+        CameraScene(stage).render("/Camera", path, 96, 2, 42, False)
+        with Image.open(path) as image:
+            images[name] = np.asarray(image, dtype=np.float32)
+    differences = {
+        channel: float(np.abs(images[left] - images[right]).mean())
+        for channel, left, right in (("roughness", "rough", "glossy"), ("metallic", "glossy", "metal"))
+    }
+    if min(differences.values()) < 0.5:
+        raise RuntimeError(f"Direct-light material response missing: {differences}")
+    return differences
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, required=True)
@@ -101,8 +129,11 @@ def main():
                 "camera_pci": result["render"]["gpu_pci"],
                 "initial_sample_z": falling.tolist(),
                 "resting_z": poses[:, 2].tolist(),
-                "cpu_physx_articulation": check_articulation() if os.environ.get("TIANSHU_PHYSICS") != "corex" else None,
+                "cpu_physx_articulation": check_articulation()
+                if os.environ.get("TIANSHU_PHYSICS") != "corex"
+                else None,
                 "semantic_labels": labels,
+                "material_mean_rgb_differences": check_direct_materials(directory),
                 "image": final["image"],
             },
             ensure_ascii=False,

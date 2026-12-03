@@ -6,13 +6,21 @@ import os
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
-from pxr import Usd, UsdGeom, UsdLux, UsdShade
-
 from a100sim.annotations import write_primary_surfaces
+from a100sim.materials import MATERIAL_CHANNELS, read_usd_material
 from a100sim.solid_geometry import solid_topology
+from PIL import Image
+from pxr import Usd, UsdGeom, UsdLux
 
-TRIANGLE = np.dtype([("points", "<f4", (3, 3)), ("colors", "<f4", (3, 3)), ("instance", "<i4")])
+TRIANGLE = np.dtype(
+    [
+        ("points", "<f4", (3, 3)),
+        ("colors", "<f4", (3, 3)),
+        ("instance", "<i4"),
+        ("metallic", "<f4", 3),
+        ("roughness", "<f4", 3),
+    ]
+)
 NODE = np.dtype([("lo", "<f4", 3), ("hi", "<f4", 3), ("first", "<i4"), ("count", "<i4"), ("right", "<i4")])
 
 
@@ -64,26 +72,33 @@ def triangles(prim, transform, number):
     out = np.empty(len(ids), TRIANGLE)
     out["points"] = (points @ transform[:3, :3] + transform[3, :3])[ids]
     out["instance"] = number
-    out["colors"] = (0.5, 0.5, 0.5)
-    color = UsdGeom.Gprim(prim).GetDisplayColorPrimvar()
-    if color and color.HasValue():
-        values = np.asarray(color.ComputeFlattened())
+
+    def per_corner(attribute):
+        values = np.asarray(attribute.ComputeFlattened())
         modes = {"vertex": ids, "varying": ids, "faceVarying": corners}
-        mode = color.GetInterpolation()
+        mode = attribute.GetInterpolation()
         if mode in modes:
-            out["colors"] = values[modes[mode]]
-        elif mode == "uniform":
-            out["colors"] = np.repeat(values, repeats, axis=0)[:, None, :]
-        elif mode == "constant":
-            out["colors"] = values[0]
-        else:
-            raise ValueError(f"Unsupported displayColor interpolation: {mode}")
-    material, _ = UsdShade.MaterialBindingAPI(prim).ComputeBoundMaterial()
-    if material:
-        surface, _, _ = material.ComputeSurfaceSource()
-        diffuse = surface.GetInput("diffuseColor") if surface else None
-        if diffuse and not diffuse.HasConnectedSource() and diffuse.Get() is not None:
-            out["colors"] = diffuse.Get()
+            return values[modes[mode]]
+        if mode == "uniform":
+            return np.repeat(values, repeats, axis=0)[:, None]
+        if mode == "constant" and len(values) == 1:
+            return values[0]
+        raise ValueError(f"Unsupported {attribute.GetPrimvarName()} interpolation: {mode}")
+
+    color = UsdGeom.Gprim(prim).GetDisplayColorPrimvar()
+    has_color = bool(color and color.HasValue())
+    primvars = UsdGeom.PrimvarsAPI(prim)
+    channels = {k: primvars.GetPrimvar("a100sim:" + k) for k in MATERIAL_CHANNELS}
+    channels = {k: v for k, v in channels.items() if v and v.HasValue()}
+    material = read_usd_material(prim, vertex_color=has_color, channels=tuple(channels))["material"]
+    base = material["base_color"]
+    out["colors"] = per_corner(color) if base["type"] == "mesh_attribute" else base["value"]
+    for key in MATERIAL_CHANNELS:
+        value = material[key]
+        values = per_corner(channels[key]) if isinstance(value, dict) else value
+        if not np.all(np.isfinite(values)) or np.any(np.asarray(values) < 0) or np.any(np.asarray(values) > 1):
+            raise ValueError(f"Invalid {key} at {prim.GetPath()}")
+        out[key] = values
     return out
 
 
@@ -130,7 +145,12 @@ class CameraScene:
                 if camera.GetProjectionAttr().Get() == "perspective":
                     tangent = camera.GetHorizontalApertureAttr().Get() / (2 * camera.GetFocalLengthAttr().Get())
                     self.cameras[str(prim.GetPath())] = (matrix, tangent, tuple(camera.GetClippingRangeAttr().Get()))
-            if prim.IsA(UsdLux.DomeLight) or prim.IsA(UsdLux.RectLight) or prim.IsA(UsdLux.SphereLight):
+            if (
+                prim.IsA(UsdLux.DomeLight)
+                or prim.IsA(UsdLux.RectLight)
+                or prim.IsA(UsdLux.SphereLight)
+                or prim.IsA(UsdLux.DistantLight)
+            ):
                 light = UsdLux.LightAPI(prim)
                 energy = (
                     np.array(light.GetColorAttr().Get())
@@ -139,11 +159,14 @@ class CameraScene:
                 )
                 if prim.IsA(UsdLux.DomeLight):
                     self.ambient += energy
+                elif prim.IsA(UsdLux.DistantLight):
+                    # A USD distant light emits along its local -Z axis.
+                    self.lights.append([*(matrix[2, :3] / np.linalg.norm(matrix[2, :3])), *energy, 1])
                 else:
                     if prim.IsA(UsdLux.RectLight):
                         rect = UsdLux.RectLight(prim)
                         energy *= rect.GetWidthAttr().Get() * rect.GetHeightAttr().Get() / math.pi
-                    self.lights.append([*matrix[3, :3], *energy])
+                    self.lights.append([*matrix[3, :3], *energy, 0])
             if not prim.IsA(UsdGeom.Gprim) or UsdGeom.Imageable(prim).ComputePurpose() not in ("default", "render"):
                 continue
             number = len(self.instances) + 1
@@ -166,7 +189,7 @@ class CameraScene:
         if not np.any(self.ambient) and not self.lights:
             self.ambient[:] = 0.65
         self.triangles, self.nodes = acceleration(np.concatenate(parts))
-        self.lights = np.ascontiguousarray(self.lights, dtype=np.float32).reshape(-1, 6)
+        self.lights = np.ascontiguousarray(self.lights, dtype=np.float32).reshape(-1, 7)
 
     def render(self, camera_path, image, size, spp, seed, annotations, *, yaw_degrees=0):
         if camera_path not in self.cameras:
@@ -196,7 +219,7 @@ class CameraScene:
         pixels = np.empty((size, size, 8), np.float32)
         ids = np.empty((size, size), np.int32)
         lib = ct.CDLL(os.environ["TIANSHU_CAMERA_LIBRARY"])
-        render = lib.tianshu_render
+        render = lib.tianshu_render_v2
         ptr, integer = ct.c_void_p, ct.c_int
         render.argtypes = [
             integer,
