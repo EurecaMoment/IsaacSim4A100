@@ -195,7 +195,8 @@ class SceneBackend(SimulatorBackend):
             and "retained_scenes" in self.settings.backend_urls
             else "scenes"
         )
-        accepted = await self._request(worker, "/scene", {**payload, "operation": operation})
+        accepted = await self._request(worker, "/scene", {**payload, "operation": operation},
+                                       timeout=float(os.environ.get("ISAACSIM_SCENE_ADMISSION_SECONDS", "40")))
         job_id = accepted["id"]
         # Once accepted, retain the upstream identity and never submit it again.
         receipt = {"id": job_id, "operation": operation}

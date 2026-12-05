@@ -10,7 +10,7 @@ from a100sim.annotations import write_primary_surfaces
 from a100sim.materials import MATERIAL_CHANNELS, read_usd_material
 from a100sim.solid_geometry import solid_topology
 from PIL import Image
-from pxr import Usd, UsdGeom, UsdLux
+from pxr import Usd, UsdGeom, UsdLux, UsdShade
 
 TRIANGLE = np.dtype(
     [
@@ -19,6 +19,8 @@ TRIANGLE = np.dtype(
         ("instance", "<i4"),
         ("metallic", "<f4", 3),
         ("roughness", "<f4", 3),
+        ("uv", "<f4", (3, 2)),
+        ("maps", "<i4", (2, 3)),
     ]
 )
 NODE = np.dtype([("lo", "<f4", 3), ("hi", "<f4", 3), ("first", "<i4"), ("count", "<i4"), ("right", "<i4")])
@@ -68,7 +70,7 @@ def topology(prim):
     raise ValueError(f"Unsupported camera geometry {prim.GetTypeName()} at {prim.GetPath()}")
 
 
-def triangles(prim, transform, number):
+def triangles(prim, transform, number, textures):
     points, indices, counts = topology(prim)
     if points.ndim != 2 or points.shape[1] != 3 or not np.isfinite(points).all() or np.any(counts < 3):
         raise ValueError(f"Invalid mesh points or face counts: {prim.GetPath()}")
@@ -101,6 +103,42 @@ def triangles(prim, transform, number):
     primvars = UsdGeom.PrimvarsAPI(prim)
     channels = {k: primvars.GetPrimvar("a100sim:" + k) for k in MATERIAL_CHANNELS}
     channels = {k: v for k, v in channels.items() if v and v.HasValue()}
+    out["maps"] = -1
+    material_binding = UsdShade.MaterialBindingAPI(prim).ComputeBoundMaterial()[0]
+    shader = material_binding.ComputeSurfaceSource("mdl")[0] if material_binding else None
+    if shader and shader.GetPrim().GetAttribute("info:mdl:sourceAsset:subIdentifier").Get() == "OmniPBR":
+        def input_value(shader, name, default):
+            socket = shader.GetInput(name)
+            value = socket.Get() if socket else None
+            return default if value is None else value
+
+        def texture_path(shader, name):
+            value = input_value(shader, name, None)
+            if not value:
+                return None
+            path = value.resolvedPath or value.path
+            if not Path(path).is_file():
+                raise ValueError(f"Missing texture for {name} on {prim.GetPath()}: {path}")
+            return path
+        if texture_path(shader, "normalmap_texture"):
+            raise ValueError("OmniPBR normal map requires tangent-frame mapping")
+        out["colors"] = input_value(shader, "diffuse_color_constant", [1, 1, 1])
+        albedo = texture_path(shader, "diffuse_texture")
+        orm = texture_path(shader, "ORM_texture") if input_value(shader, "enable_ORM_texture", False) else None
+        for slot, path in enumerate((albedo, orm)):
+            if not path:
+                continue
+            if path not in textures:
+                with Image.open(path) as image:
+                    pixels = np.ascontiguousarray(image.convert("RGBA"), dtype=np.uint8)
+                offset = sum(data.size // 4 for _, data in textures.values())
+                textures[path] = ((offset, pixels.shape[1], pixels.shape[0]), pixels)
+            out["maps"][:, slot, :] = textures[path][0]
+        if albedo or orm:
+            out["uv"] = per_corner(primvars.GetPrimvar("st"))
+        out["metallic"] = input_value(shader, "metallic_texture_influence" if orm else "metallic_constant", 1 if orm else 0)
+        out["roughness"] = input_value(shader, "reflection_roughness_texture_influence" if orm else "reflection_roughness_constant", 1 if orm else .5)
+        return out
     material = read_usd_material(prim, vertex_color=has_color, channels=tuple(channels))["material"]
     base = material["base_color"]
     out["colors"] = per_corner(color) if base["type"] == "mesh_attribute" else base["value"]
@@ -114,29 +152,39 @@ def triangles(prim, transform, number):
 
 
 def acceleration(items):
-    if not len(items) or len(items) > 8_000_000:
-        raise ValueError("A camera scene requires 1 to 8 million triangles")
+    if not len(items) or len(items) > np.iinfo(np.int32).max // 2:
+        raise ValueError("A camera scene requires a nonempty triangle array within the BVH index range")
     lo, hi = items["points"].min(axis=1), items["points"].max(axis=1)
     centers = (lo + hi) * 0.5
-    order = np.arange(len(items))
-    nodes = []
-
-    def split(start, end):
-        ids = order[start:end]
-        lower, upper = lo[ids].min(axis=0), hi[ids].max(axis=0)
-        i = len(nodes)
-        nodes.append((lower, upper, start, end - start, 0))
-        if end - start > 8:
-            axis = np.ptp(centers[ids], axis=0).argmax()
-            half = (end - start) // 2
-            order[start:end] = ids[np.argpartition(centers[ids, axis], half)]
-            left = split(start, start + half)
-            right = split(start + half, end)
-            nodes[i] = (lower, upper, left, 0, right)
-        return i
-
-    split(0, len(items))
-    return items[order], np.array(nodes, NODE)
+    # Morton-sort triangle centers and construct a balanced tree in vectorized levels.
+    span = np.maximum(np.ptp(centers, axis=0), np.finfo(np.float32).eps)
+    quant = ((centers - centers.min(axis=0)) * (1023 / span)).clip(0, 1023).astype(np.uint32)
+    def spread(bits):
+        bits = (bits | bits << 16) & 0x030000ff
+        bits = (bits | bits << 8) & 0x0300f00f
+        bits = (bits | bits << 4) & 0x030c30c3
+        return (bits | bits << 2) & 0x09249249
+    codes = spread(quant[:, 0]) | (spread(quant[:, 1]) << 1) | (spread(quant[:, 2]) << 2)
+    order = np.argsort(codes, kind='stable')
+    leaf_count = 1 << max(0, ((len(items) + 7) // 8 - 1).bit_length())
+    if leaf_count > len(items):
+        raise ValueError("Invalid camera acceleration tree size")
+    nodes = np.zeros(2 * leaf_count - 1, NODE)
+    first = np.arange(leaf_count, dtype=np.int64) * len(items) // leaf_count
+    leaves = nodes[leaf_count - 1:]
+    leaves['first'] = first
+    leaves['count'] = np.diff(np.append(first, len(items)))
+    leaves['lo'] = np.minimum.reduceat(lo[order], first, axis=0)
+    leaves['hi'] = np.maximum.reduceat(hi[order], first, axis=0)
+    level = leaf_count // 2
+    while level:
+        indices = np.arange(level - 1, 2 * level - 1)
+        left, right = 2 * indices + 1, 2 * indices + 2
+        nodes['lo'][indices] = np.minimum(nodes['lo'][left], nodes['lo'][right])
+        nodes['hi'][indices] = np.maximum(nodes['hi'][left], nodes['hi'][right])
+        nodes['first'][indices], nodes['right'][indices] = left, right
+        level //= 2
+    return items[order], nodes
 
 
 class CameraScene:
@@ -147,6 +195,7 @@ class CameraScene:
         parts, self.instances, self.classes = [], {}, {"background": 0}
         self.ambient = np.zeros(3)
         self.lights = []
+        textures = {}
         for prim in Usd.PrimRange.Stage(stage, Usd.TraverseInstanceProxies()):
             if not prim.IsA(UsdGeom.Imageable) or UsdGeom.Imageable(prim).ComputeVisibility() == "invisible":
                 continue
@@ -199,11 +248,12 @@ class CameraScene:
                 "semantic_label": label,
                 "semantic_id": self.classes.setdefault(label, len(self.classes)),
             }
-            parts.append(triangles(prim, matrix, number))
+            parts.append(triangles(prim, matrix, number, textures))
         if not parts:
             raise ValueError("The camera scene contains no supported visible geometry")
         if not np.any(self.ambient) and not self.lights:
             self.ambient[:] = 0.65
+        self.pixels = np.concatenate([pixels.reshape(-1,4) for _, pixels in textures.values()]) if textures else np.empty((0,4), dtype=np.uint8)
         self.triangles, self.nodes = acceleration(np.concatenate(parts))
         self.lights = np.ascontiguousarray(self.lights, dtype=np.float32).reshape(-1, 13)
 
@@ -236,7 +286,7 @@ class CameraScene:
         ids = np.empty((size, size), np.int32)
         lib = ct.CDLL(os.environ["TIANSHU_CAMERA_LIBRARY"])
         bounces = path_bounces() if bounces is None else bounces
-        render = lib.tianshu_render_v4
+        render = lib.tianshu_render_v5
         ptr, integer = ct.c_void_p, ct.c_int
         render.argtypes = [
             integer,
@@ -245,6 +295,8 @@ class CameraScene:
             integer,
             integer,
             ct.c_uint,
+            ptr,
+            integer,
             ptr,
             integer,
             ptr,
@@ -264,6 +316,7 @@ class CameraScene:
             spp,
             bounces,
             seed,
+            self.pixels.ctypes.data, len(self.pixels),
             self.triangles.ctypes.data,
             len(self.triangles),
             self.nodes.ctypes.data,

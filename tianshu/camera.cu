@@ -5,14 +5,14 @@
 
 namespace {
 struct Vec { float x, y, z; };
-struct Triangle { Vec a, b, c, color_a, color_b, color_c; int instance; Vec metallic, roughness; };
+struct Triangle { Vec a, b, c, color_a, color_b, color_c; int instance; Vec metallic, roughness; float uv[6]; int maps[2][3]; };
 struct Node { Vec lo, hi; int first, count, right; };
 struct Light { Vec position, radiance, edge_u, edge_v; float kind; };
 struct Camera {
     Vec origin, right, up, forward, ambient;
     float tangent, near_clip, far_clip, meters;
 };
-static_assert(sizeof(Triangle) == 100 && sizeof(Node) == 36 && sizeof(Camera) == 76 && sizeof(Light) == 52, "Unexpected COREX ABI");
+static_assert(sizeof(Triangle) == 148 && sizeof(Node) == 36 && sizeof(Camera) == 76 && sizeof(Light) == 52, "Unexpected COREX ABI");
 
 __device__ Vec add(Vec a, Vec b) { return {a.x+b.x,a.y+b.y,a.z+b.z}; }
 __device__ Vec sub(Vec a, Vec b) { return {a.x-b.x,a.y-b.y,a.z-b.z}; }
@@ -119,8 +119,20 @@ __device__ Vec ray(Camera c,int x,int y,int size,float dx,float dy) {
     return add(c.forward,add(mul(c.right,((x+dx)*2/size-1)*c.tangent),
                              mul(c.up,(1-(y+dy)*2/size)*c.tangent)));
 }
+__device__ Vec sample_map(const uchar4 *pixels,const int *map,float u,float v,bool srgb) {
+    float x=(u-floorf(u))*map[1]-.5f,y=(1.f-(v-floorf(v)))*map[2]-.5f;
+    int ix=(int)floorf(x),iy=(int)floorf(y);
+    float fx=x-ix,fy=y-iy; Vec result={0,0,0};
+    for(int j=0;j<2;++j) for(int i=0;i<2;++i) {
+        int col=(ix+i+map[1])%map[1],row=(iy+j+map[2])%map[2];
+        uchar4 c=pixels[map[0]+row*map[1]+col]; float rgb[3]={c.x/255.f,c.y/255.f,c.z/255.f};
+        if(srgb) for(int k=0;k<3;++k) rgb[k]=rgb[k]<=.04045f?rgb[k]/12.92f:powf((rgb[k]+.055f)/1.055f,2.4f);
+        Vec color={rgb[0],rgb[1],rgb[2]};result=add(result,mul(color,(i?fx:1-fx)*(j?fy:1-fy)));
+    }
+    return result;
+}
 __global__ void render(Camera c,int size,int spp,int bounces,unsigned seed,const Node *nodes,const Triangle *tris,
-                       const Light *lights,int nlights, float *pixels, int *instances) {
+                       const Light *lights,int nlights,const uchar4 *textures, float *pixels, int *instances) {
     const int pixel=blockIdx.x*blockDim.x+threadIdx.x;
     if (pixel>=size*size) return;
     const int x=pixel%size,y=pixel/size;
@@ -153,8 +165,14 @@ __global__ void render(Camera c,int size,int spp,int bounces,unsigned seed,const
                 instances[pixel]=tri.instance;
             }
             const Vec weights={1-h.u-h.v,h.u,h.v};
-            const Vec base=add(mul(tri.color_a,weights.x),add(mul(tri.color_b,weights.y),mul(tri.color_c,weights.z)));
-            const float metallic=dot(weights,tri.metallic), roughness=dot(weights,tri.roughness);
+            Vec base=add(mul(tri.color_a,weights.x),add(mul(tri.color_b,weights.y),mul(tri.color_c,weights.z)));
+            float metallic=dot(weights,tri.metallic), roughness=dot(weights,tri.roughness);
+            if(tri.maps[0][0]>=0 || tri.maps[1][0]>=0) {
+                float u=weights.x*tri.uv[0]+weights.y*tri.uv[2]+weights.z*tri.uv[4];
+                float v=weights.x*tri.uv[1]+weights.y*tri.uv[3]+weights.z*tri.uv[5];
+                if(tri.maps[0][0]>=0) base=multiply(base,sample_map(textures,tri.maps[0],u,v,true));
+                if(tri.maps[1][0]>=0) {Vec orm=sample_map(textures,tri.maps[1],u,v,false); metallic*=orm.z;roughness*=orm.y;}
+            }
             const Vec view=unit(mul(d,-1.f));
             Vec incoming={0,0,0};
             if(!bounces) incoming=mul(multiply(base,c.ambient),1.f-metallic);
@@ -210,21 +228,22 @@ struct Buffer {
 };
 }
 
-extern "C" const char *tianshu_render_v4(int gpu,const Camera *c,int size,int spp,int bounces,unsigned seed,
-        const Triangle *tris,int ntris,const Node *nodes,int nnodes,const Light *lights,int nlights,
+extern "C" const char *tianshu_render_v5(int gpu,const Camera *c,int size,int spp,int bounces,unsigned seed,
+        const uchar4 *maps,int npixels,const Triangle *tris,int ntris,const Node *nodes,int nnodes,const Light *lights,int nlights,
         float *out,int *ids,char *pci) {
-    Buffer triangles,tree,lamps,image,labels;
+    Buffer triangles,tree,lamps,image,labels,textures;
     size_t n=size_t(size)*size;
 #define CHECK(call) do { cudaError_t e=(call); if(e!=cudaSuccess) return cudaGetErrorString(e); } while(0)
     CHECK(cudaSetDevice(gpu));
     CHECK(cudaDeviceGetPCIBusId(pci,32,gpu));
+    if(npixels) { CHECK(textures.allocate(sizeof(uchar4)*size_t(npixels),maps)); }
     CHECK(triangles.allocate(sizeof(Triangle)*ntris,tris));
     CHECK(tree.allocate(sizeof(Node)*nnodes,nodes));
     if(nlights) { CHECK(lamps.allocate(sizeof(Light)*nlights,lights)); }
     CHECK(image.allocate(n*8*sizeof(float)));
     CHECK(labels.allocate(n*sizeof(int)));
     render<<<(n+127)/128,128>>>(*c,size,spp,bounces,seed,(const Node *)tree.ptr,(const Triangle *)triangles.ptr,
-        (const Light *)lamps.ptr,nlights,(float *)image.ptr,(int *)labels.ptr);
+        (const Light *)lamps.ptr,nlights,(const uchar4 *)textures.ptr,(float *)image.ptr,(int *)labels.ptr);
     CHECK(cudaGetLastError());
     CHECK(cudaDeviceSynchronize());
     CHECK(cudaMemcpy(out,image.ptr,n*8*sizeof(float),cudaMemcpyDeviceToHost));
