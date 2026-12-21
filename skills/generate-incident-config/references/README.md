@@ -1,3 +1,5 @@
+[Chinese translation](README_zh.md)
+
 # References — generate-incident-config
 
 Loaded on demand. Read `SKILL.md` first.

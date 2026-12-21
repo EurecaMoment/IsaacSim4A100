@@ -1,3 +1,5 @@
+[Chinese translation](README_zh.md)
+
 This standalone example provides a generic script for running a follow-target example on any supported robot that uses RMPflow to reach a target while avoiding obstacles.  The purpose of this script is to show only how to use RMPflow, and for the sake of simplicity, it does not use the task/controller paradigm that is typical in other Isaac Sim examples.
 
 The ./supported_robot_follow_target_example.py script takes in runtime with the path to the robot USD asset (which is assumed to be stored on the Nucleus Server) and the name of the robot.  By running the script with the default command line arguments, the list of supported robot names will be printed in the terminal.
@@ -10,7 +12,7 @@ The supported command-line arguments are as follows:
 
     --robot-name: Name of robot that maps to the stored RMPflow config.  Defaults to "Cobotta_Pro_900"
 
-    --usd-path: Path to robot USD asset on the Nucleus Server.  Defaults to "/Isaac/Robots/Denso/cobotta_pro_900.usd".  The typical location of a specific robot is under 
+    --usd-path: Path to robot USD asset on the Nucleus Server.  Defaults to "/Isaac/Robots/Denso/cobotta_pro_900.usd".  The typical location of a specific robot is under
                 "/Isaac/Robots/{manufacturer_name}/{robot_name}/{robot_name}.usd"
 
     --add-orientation-target: Add the orientation of the target cube to the RMPflow target. Defaults to False.
@@ -47,5 +49,3 @@ Multiple valid combinations of command line arguments are shown for different su
     python.sh supported_robot_follow_target_example.py --robot-name UR16e --usd-path "/Isaac/Robots/UniversalRobots/ur16e/ur16e.usd"
 
     python.sh supported_robot_follow_target_example.py --robot-name FestoCobot --usd-path "/Isaac/Robots/Festo/FestoCobot/festo_cobot.usd"
-
-

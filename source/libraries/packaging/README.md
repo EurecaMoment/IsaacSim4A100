@@ -1,3 +1,5 @@
+[Chinese translation](README_zh.md)
+
 # Library packaging
 
 Python wheels and native archives use separate workflows because they follow different packaging standards.

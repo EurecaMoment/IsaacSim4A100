@@ -1,8 +1,10 @@
-# TG-V200 部署
+[Chinese translation](README_zh.md)
 
-`bash deploy.sh detect` 在 COREX 机器上选择 TG-V200，返回物理编号、PCI 地址、驱动和剩余显存相关信息。
-`ISAAC_GPU=4` 固定使用物理 4 号设备。多芯片板上可能出现重复 UUID，此时使用物理编号或
-`ixsmi --query-gpu=index,pci.bus_id --format=csv` 给出的完整 PCI 地址。
+# TG-V200 deployment
+
+`bash deploy.sh detect` on the COREX machine selects TG-V200 and returns the physical number, PCI address, drive and the remaining data.
+`ISAAC_GPU=4` Fixed using Physical 4 device. Multi-chip boards may have a repeated UUID, this time using a physical number or
+`ixsmi --query-gpu=index,pci.bus_id --format=csv` gives the full PCI address.
 
 ```bash
 export ISAACSIM_BACKEND=tianshu
@@ -14,41 +16,45 @@ bash deploy.sh smoke
 bash deploy.sh serve
 ```
 
-`prepare` 需要 COREX 1.2、主机 G++ 开发文件、Python 3.10 和 uv。可通过
-`COREX_ROOT`、`TIANSHU_PYTHON`、`UV_BIN` 指定路径。相机源码用 COREX Clang 编译为
-`ivcore20`。运行时核对 COREX 实际返回的 PCI 地址。两台机器可以共用同一个运行时目录，
-任务记录按主机名和物理卡分别存放。
+`prepare` requires COREX 1.2, host G++ development files, Python 3.10 and uv.
+`COREX_ROOT`, `TIANSHU_PYTHON`, `UV_BIN` Specify the path.
+`ivcore20`. Verify the actual return PCI addresses of COREX when running. Two machines can share the same running time directory,
+The task record is stored by the host name and physical card respectively.
 
-HTTP 使用仓库已有的 `POST /simulate`、`GET /jobs/<id>` 和 `GET /health`。
-默认地址为 `127.0.0.1:8321`。使用原仓库带的双物体示例即可提交任务。
+HTTP uses the existing `POST /simulate`, `GET /jobs/<id>` and `GET /health`.
+The default address is `127.0.0.1:8321`. The task can be submitted using a binary instance of the original warehouse band.
 
 ```bash
 python3 a100/examples/client.py a100/examples/cube.json --url http://127.0.0.1:8321
 ```
 
-BenchForge / DSH 使用同一套 `isaacsim_rpc.v1.SimulationService` 协议。gRPC 网关使用独立的
-Python 3.11 或 3.12 环境。可用 `TIANSHU_GRPC_PYTHON` 指定已有解释器。
+BenchForge / DSH uses the same set of `isaacsim_rpc.v1.SimulationService` protocols.
+Python 3.11 or 3.12 environments. `TIANSHU_GRPC_PYTHON` is available to specify an existing interpreter.
 
 ```bash
 bash deploy.sh prepare-grpc
 bash deploy.sh serve-grpc
 ```
 
-默认 gRPC 端口是 `18500`。该命令启动通用仿真、持久场景和交互预览工作进程。
-持久场景包含 USD 导入、编辑、检查、物理步进、状态读取、相机采集、USD/USDZ 导出和关闭。
-各工作进程完成真实暖机后才报告就绪。读写资产的根目录由 `TIANSHU_ASSET_ROOT` 指定。
+The default gRPC port is `18500`. The command starts the process of generic simulation, durable scenarios and interactive previews.
+The durable scenarios include USD input, editing, checking, physical steps, state reading, camera acquisition, USD/USDZ output and shutdown.
+Work processes are not reported until the actual heater is completed. The root directory of read-write assets is specified by `TIANSHU_ASSET_ROOT`.
 
-| 环节 | 实现与范围 |
+| Connections | Implementation and scope |
 | --- | --- |
-| 天数原生刚体 | TG-V200 求解独立球体、轴对齐方块的竖直下落与地面接触，以及水平投影完全重合的方块堆叠。方块从静止开始，可有间距、不同高度或静止底座，接触采用零恢复系数。多个堆叠列在卡上并行。错位、倾斜、初始穿透、一般碰撞、关节和持久 USD 会话使用 CPU PhysX。严格真卡模式 `TIANSHU_PHYSICS=corex` 会拒绝超出原生范围的通用作业。 |
-| 通用物理 | NVIDIA OVPhysX 读取 OpenUSD，CPU 求解重力、物体间碰撞和刚体位姿，支持几何体以及已有 mesh.npz 的凸包碰撞。持久场景使用这一路径。`TIANSHU_PHYSICS=physx` 对通用接口强制使用 PhysX。`simulation.json` 返回实际的 `physics_device` 和 `physics_backend`。 |
-| 相机与材质 | TG-V200 执行蒙特卡洛路径追踪，默认最多 32 次间接反弹，支持 GGX 金属度、粗糙度、漫反射、矩形面积光软阴影、方向光、点光和常量穹顶光。透视相机可捕获球体、方块、胶囊、圆柱、圆锥、静态多边形网格和顶点色。像素中心射线独立生成米制深度和距离、世界法线、实例 ID 和语义 ID。 |
-| 接口边界 | 全量 NVIDIA Kit、CUDA GPU PhysX、原生 RTX 相机、RTX LiDAR、MDL 路径追踪、Gaussian、Replicator 和 Isaac Lab 训练均不在此后端提供的能力中。gRPC 的可用操作按本后端独立报告。 |
+| Celestial numbers are natural. | TG-V200 solves the problem of independent spheres, straight-down contact of axis-aligned squares with the ground, and the stacking of squares that project horizontally with complete convergence. The squares start at a stationary position, with spacing, varying heights or static bases, contacting with zero recovery coefficients. Multiple stacks are parallel on the card. Error, slope, initial penetration, general collision, joints and persistent USD conversations use the CPU PhysX. The strict card mode `TIANSHU_PHYSICS=corex` will reject general operation beyond the original range. |
+| General physics | NVIDIA OVPhysX is reading. OpenUSD The CPU attempts to solve gravity, inter-object collisions and rigidity, supporting geometry and convex collisions of existing mesh.npz. `TIANSHU_PHYSICS=physx` It's a must-have for public interfaces. PhysX - What? `simulation.json` It's the real thing. `physics_device` and `physics_backend` - What? |
+| Cameras and materials | TG-V200 performs Monte Carlo path tracking, with a default of up to 32 indirect bounce, supporting GGX metallicity, roughness, long reflection, rectangular area light-soft shadows, directional light, spotlight and constant optical spectroscopy. Through the camera you can capture globes, squares, capsules, cylinders, cylindres, static polygonal grids and top colors. |
+| The border crossing | The full range of NVIDIA Kit, CUDA GPU, PhysX, native RTX cameras, RTX LiDAR, MDL tracking path, Gaussian, Replicator and Isaac Lab training is not available at this rear end. |
 
-`smoke` 让立方体和球体在重力下落到地面，分别读取两个时刻的位姿，检查静止高度、
-两种物体的有效深度像素以及导出 USD 的位姿。输出目录为
-`$ISAACSIM_STATE_ROOT/tianshu/<hostname>/gpu-<index>/smoke`。日志中的 `gpu_pci` 来自实际提交渲染内核的设备。
+`smoke` lets the cube and the sphere fall to the ground under gravity, reading the positions of the two moments, respectively, and checking the stationary altitude.
+Effective depth pixels for both objects and the position of the USD to be exported.
+`$ISAACSIM_STATE_ROOT/tianshu/<hostname>/gpu-<index>/smoke`. The `gpu_pci` in the log comes from the device that actually submitted the rendering kernel.
 
-启动前通过 `TIANSHU_PATH_BOUNCES` 可指定最多 1–32 次间接反弹。设为 0 可复现直接光照模式。
-正式采集默认输出 2048 × 2048，每像素 1024 个样本。请求可用 `render.size` 和 `render.spp` 指定其他值。gRPC Health 返回部署的分辨率和采样上限。
-验收场景中，红色地面反射太阳光，照亮未受阳光直射的白墙。验收记录分别返回直接光与间接光的墙面 RGB。
+The `TIANSHU_PATH_BOUNCES` can be specified as a maximum of 1 ton32 indirect bounce before launch.
+Officially collects the default output of 2048 × 2048, 1024 samples per pixel. Requests are made for `render.size` and `render.spp` to specify other values. GRPC Health returns the deployment resolution and sampling upper limit.
+In the reception scene, the red ground reflects sunlight, illuminating white walls not directly exposed to sunlight. The reception records return RGB on the walls of direct and indirect light respectively.
+
+## Retained native operations
+
+The TG-V200 worker supports versioned scene checkpoints, hybrid and path-traced rendering, and per-view publication according to live capability discovery. Retained rigid-body, joint and gripper controllers expose their supported action contracts through the service. The fleet gateway preserves original job affinity and durable job identity. Use the worker's health and discovery responses to select operations supported by the deployed runtime.

@@ -1,3 +1,5 @@
+[Chinese translation](README_zh.md)
+
 # USD to URDF Exporter UI
 
 Provides the UI for exporting USD articulated robots to URDF format.

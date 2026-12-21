@@ -1,3 +1,5 @@
+[Chinese translation](README_zh.md)
+
 # Benchmarks
 
 Measure simulation, control, and sensor workloads with

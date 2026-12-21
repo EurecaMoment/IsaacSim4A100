@@ -1,164 +1,165 @@
+[Chinese translation](README_zh.md)
+
 # rtx4090_grpc
 
-服务通过 `isaacsim_rpc.v1.SimulationService` 提供 RTX 快照和持久 USD 场景。快照与持久场景共用 GPU 队列，在 Kit 主线程执行。每个持久场景拥有独立的 USD 状态，上传资产可包含 USD、纹理及其他依赖。导入保留 USD 材质网络，RTX 渲染使用场景内的相机和灯光。
+The service offers RTX snapshots and durable USD scenes through `isaacsim_rpc.v1.SimulationService`. Snapshots share GPU queues with durable scenes, executed on the main thread of the Kit. Each durable scene has a separate USD state, and upload assets can contain USD, textures, and other dependencies.
 
-两者可以同时部署（建议使用不同的 `ISAAC_GPU` 和不同的产物目录），互不依赖、互不转发。
+The two can be deployed simultaneously, with different `ISAAC_GPU` and different product directories suggested, and are not interdependent, nor inter-transmitted.
 
 ```
           ┌── HTTP  :18409  (rtx4090/service.py)  ──┐
-客户端 ───┤                                         ├──► Isaac Sim 引擎 (Kit/PhysX/RTX)
+Client ───┤                                         ├──► Isaac Sim engine (Kit/PhysX/RTX)
           └── gRPC  :18500  (rtx4090_grpc)        ──┘
 ```
 
-## 接口映射
+## Interface mapping
 
-| gRPC 方法 | 用途 |
+| GRPC method | Useful |
 | --- | --- |
-| `Health`、`GetCapabilities`、`GetApiCatalog` | 读取运行状态、当前支持的操作和参数结构 |
-| `UploadAsset`、`ListAssets` | 上传不可变文件，按同一资产 ID 和相对路径组织 USD 与纹理 |
-| `SubmitJob` | 根据工作负载字段提交快照、持久场景任务或目录功能，返回作业 ID |
-| `GetJob`、`WatchJob`、`CancelJob` | 查询、观察或请求取消已受理的作业 |
-| `DownloadArtifact`、`AckJob` | 按作业清单下载产物，确认后允许服务清理已下载的文件 |
+| `Health`、`GetCapabilities`、`GetApiCatalog` | Read the running status, current supported operations and parameters structure |
+| `UploadAsset`、`ListAssets` | Uploaded unchanged file, organized by the same asset ID and relative path USD with texture |
+| `SubmitJob` | Submit a snapshot, persistent scene task or directory function based on the workload field and return the task ID |
+| `GetJob`、`WatchJob`、`CancelJob` | Inquiry, observation or request cancellation of accepted tasks |
+| `DownloadArtifact`、`AckJob` | Download products according to the to-do list and clear the downloaded documents after confirmation |
 
-通过 `asset.import` 建立场景后，用返回的 `session_id` 继续编辑、推进物理、检查、采集或导出。`scene.preview` 返回当前持久 USD 版本的一张 PNG。`scene.capture` 使用最近一次物理推进后保存的状态，同时渲染指定的相机。开启标注时每个视角附有深度、距离、法线、实例、语义及有效像素掩码。
+Passed by `asset.import` I'm not going to be able to do that. `session_id` It's a great way to continue editing, advancing physics, checking, collecting or exporting. `scene.preview` Returns a PNG of the current stable version of USD. `scene.capture` Using the most recent physics-developed state-of-the-art, and simultaneously rendering the designated camera. Each viewpoint is covered with depth, distance, line of sight, instance, semantic and valid pixel masks when it opens the tag.
 
-错误码映射：参数错误→`INVALID_ARGUMENT`、任务不存在→`NOT_FOUND`、队列满→`RESOURCE_EXHAUSTED`、引擎未就绪→`UNAVAILABLE`。
+Error code mapping: Error of parameters→ `INVALID_ARGUMENT` There is no mission `NOT_FOUND` The queue is full. `RESOURCE_EXHAUSTED` Engine not ready→ `UNAVAILABLE` - What?
 
-## 目录结构
+## Directory structure
 
 ```
 rtx4090_grpc/
 ├── proto/isaacsim_rpc/v1/
-│   └── simulation.proto        # proto 统一定义目录
-├── generated/                  # protoc 生成产物（不入库）
+│   └── simulation.proto        # shared protocol definitions
+├── generated/                  # generated protoc output (ignored)
 ├── server/
-│   ├── config.py               # 配置：命令行 > .env > 默认
-│   ├── rpc.py                  # 生成代码统一导入入口
-│   ├── engine.py               # 创建 SimulationApp + RtxQueue，主线程作业循环
-│   ├── codec.py                # protobuf ⇄ 上游 JSON 转换
-│   ├── servicer.py             # 三个 RPC，直接操作本地队列
-│   └── main.py                 # 服务入口
+│   ├── config.py               # configuration: CLI > .env > defaults
+│   ├── rpc.py                  # generated binding import entry
+│   ├── engine.py               # creates SimulationApp and RtxQueue; main-thread job loop
+│   ├── codec.py                # protobuf to/from upstream JSON
+│   ├── servicer.py             # three RPCs operating on the local queue
+│   └── main.py                 # service entry point
 ├── client/
-│   ├── scenes.py               # 内置场景 + JSON 场景解析
+│   ├── scenes.py               # built-in scenes and JSON parsing
 │   └── cli.py                  # health / submit / status / run
-├── start.sh                    # 用户入口：后台启动
-├── shutdown.sh                 # 用户入口：优雅停止
-├── restart.sh                  # 用户入口：重启
+├── start.sh                    # start in background
+├── shutdown.sh                 # graceful stop
+├── restart.sh                  # restart
 ├── scripts/
 │   ├── lib/
-│   │   └── common.sh           # 公共函数：.env 加载、PID/端口检查
-│   ├── system/                 # 系统脚本：环境准备与运行时启动
-│   │   ├── setup_venv.sh       # 一键：venv + 依赖 + 代码生成 + 运行时库
-│   │   ├── gen_proto.sh        # 由 proto 生成 pb2
-│   │   ├── install_runtime_deps.sh  # 为 Isaac Python 3.12 装 gRPC 运行库
-│   │   └── run_server.sh       # 前台启动引擎 + gRPC（被 start.sh 调用）
-│   └── test/                   # 测试脚本
-│       └── test_api.sh         # 接口测试入口（读取 .env 中的地址）
+│   │   └── common.sh           # shared .env loading and PID/port checks
+│   ├── system/                 # environment preparation and runtime launch
+│   │   ├── setup_venv.sh       # venv, dependencies, generated bindings and runtime libraries
+│   │   ├── gen_proto.sh        # generate pb2 from proto
+│   │   ├── install_runtime_deps.sh  # install gRPC runtime for Isaac Python 3.12
+│   │   └── run_server.sh       # foreground engine and gRPC entry used by start.sh
+│   └── test/                   # test scripts
+│       └── test_api.sh         # API tests using the address in .env
 ├── tests/
-│   ├── test_servicer_unit.py   # 不加载引擎的 RPC 层单测
-│   ├── test_api.py             # 接口级测试（Health/SubmitJob/GetJob/错误码）
-│   └── smoke_test.py           # 端到端最小冒烟
-├── runtime_python/             # Isaac Python 3.12 的 gRPC 运行库（不入库）
-├── state/                      # 运行时：grpc.pid / grpc.log / jobs/（不入库）
-├── .env                        # 生效配置（不入库）
+│   ├── test_servicer_unit.py   # RPC unit tests without engine
+│   ├── test_api.py             # API tests (Health/SubmitJob/GetJob/error codes)
+│   └── smoke_test.py           # minimal end-to-end smoke test
+├── runtime_python/             # gRPC runtime libraries for Isaac Python 3.12 (ignored)
+├── state/                      # runtime: grpc.pid, grpc.log and jobs (ignored)
+├── .env                        # active configuration (ignored)
 ├── .env.example
-├── requirements.txt            # 开发侧（客户端/代码生成）
-├── requirements-runtime.txt    # 引擎侧（Isaac Python 3.12）
+├── requirements.txt            # development dependencies (client and code generation)
+├── requirements-runtime.txt    # engine dependencies (Isaac Python 3.12)
 └── README.md
 ```
 
-## 快速开始
+## It started fast.
 
 ```bash
 cd /mnt/data/zhouwei/IsaacSim4A100/rtx4090_grpc
 
-# 1) 首次：venv + 依赖 + 生成 pb2 + 安装 Isaac Python 运行库
+# 1) For the first time: venv + dependency + generate pb2 + install Isaac Python operating library
 bash scripts/system/setup_venv.sh
 
-# 2) 启停（后台常驻，自动管理 PID 与日志）
-bash start.sh               # 立即返回，服务后台加载，日志 state/grpc.log
-bash start.sh --wait        # 阻塞等待就绪（脚本编排时用）
-bash shutdown.sh            # 优雅停止，30s 未退出则强制结束
-bash restart.sh             # 重启
+# 2) Activate the back-end residency, automatically manage PID and logs)
+bash start.sh               # returns immediately; background loading in state/grpc.log
+bash start.sh --wait        # wait until ready for scripted orchestration
+bash shutdown.sh            # graceful stop, force after 30s
+bash restart.sh             # restart
 
-# 3) 接口测试（Health / SubmitJob / GetJob + 错误码）
+# 3) Interface testing (Health / SubmitJob / GetJob + error code)
 bash scripts/test/test_api.sh
 ```
 
-也可以前台启动、直接看输出：
+You can also start the preview and see the output directly:
 
 ```bash
-bash scripts/system/run_server.sh                  # 前台运行（默认取 .env）
-ISAAC_GPU=1 bash scripts/system/run_server.sh      # 临时换卡
+bash scripts/system/run_server.sh                  # run in foreground, using .env by default
+ISAAC_GPU=1 bash scripts/system/run_server.sh      # temporarily select GPU
 ```
 
-其它测试：
+Other tests:
 
 ```bash
-.venv/bin/python tests/test_servicer_unit.py    # RPC 层单测，不加载引擎、不占 GPU
-.venv/bin/python tests/smoke_test.py            # 端到端最小冒烟
+.venv/bin/python tests/test_servicer_unit.py    # RPC unit tests without engine or GPU
+.venv/bin/python tests/smoke_test.py            # minimal end-to-end smoke test
 ```
 
-客户端：
+The client:
 
 ```bash
 .venv/bin/python -m client.cli health
 .venv/bin/python -m client.cli submit --scene cube
-.venv/bin/python -m client.cli status --job-id <32位hex>
+.venv/bin/python -m client.cli status --job-id <32_HEX_DIGITS>
 .venv/bin/python -m client.cli run --scene cube
 .venv/bin/python -m client.cli run --scene ./my_scene.json
 ```
 
-## 配置
+## Configuration
 
-优先级：命令行参数 > `.env` / 环境变量 > 内置默认值。
+Prioritization: Command line parameters > `.env` / Environmental variables > Built-in default value.
 
-| 变量 | 默认 | 说明 |
+| Variable | By default | Explanation |
 |------|------|------|
-| `GRPC_HOST` | `127.0.0.1` | 监听地址 |
-| `GRPC_PORT` | `18500` | 监听端口 |
-| `GRPC_MAX_WORKERS` | `16` | gRPC 工作线程数 |
-| `GRPC_QUEUE_SIZE` | `64` | 作业队列容量 |
-| `GRPC_REFLECTION` | `1` | 是否开启 gRPC 反射 |
-| `ISAAC_SIM_DIR` | 复用 `rtx4090/.env` | Isaac Sim 安装目录 |
-| `ISAAC_GPU` | 复用 `rtx4090/.env` | 物理 GPU 序号 |
-| `RTX4090_GRPC_STATE_ROOT` | `<本目录>/state` | 产物根目录 |
-| `RTX4090_RETAINED_RENDER_SETTINGS` | 未设置 | 服务端 JSON 文件路径，每个持久场景采集作业开始时读取一次 |
+| `GRPC_HOST` | `127.0.0.1` | Address of the hearing |
+| `GRPC_PORT` | `18500` | Monitoring ports |
+| `GRPC_MAX_WORKERS` | `16` | The number of working threads in gRPC |
+| `GRPC_QUEUE_SIZE` | `64` | Capacity of the task queue |
+| `GRPC_REFLECTION` | `1` | Whether to turn on gRPC reflection |
+| `ISAAC_SIM_DIR` | Reuse the `rtx4090/.env` | Isaac Sim Installation directory |
+| `ISAAC_GPU` | Reuse the `rtx4090/.env` | Physical GPU code |
+| `RTX4090_GRPC_STATE_ROOT` | `<this_directory>/state` | Product root directory |
+| `RTX4090_RETAINED_RENDER_SETTINGS` | Not set | The JSON file path at the server end, read once at the start of each persistent scene collection task |
 
-持久场景采集的默认渲染配置为 `{"product_limit":8,"tiled":true,"warmup_frames":2,"aov_device":"cuda"}`。
-每组机位共用一个原生平铺渲染目标，按请求的子帧数在同一冻结物理帧内渲染。颜色、深度、距离和法线暂存在
-`ISAAC_GPU` 指定的同一张显卡上，完成后读取每台相机的完整图像和标注。作业回执中的 `render_groups`
-记录实际 GPU、组大小、原生子帧分段和写出时间。将配置文件中的 `product_limit` 调为 16 可在一组中采集 16 个机位。
-服务支持原子替换该文件，正在运行的作业沿用启动时读取的配置。
+The default rendering configuration for the durable scene collection is `{"product_limit":8,"tiled":true,"warmup_frames":2,"aov_device":"cuda"}`.
+Each group of machines shares a native flat-painted rendering objective, where the number of sub-parts is temporarily present in the same freezing physical array as requested.
+`ISAAC_GPU` On the same graphics card, complete images and labels of each camera are read after completion. `render_groups`
+Record the actual GPU, the group size, the native subset and write the time. `product_limit` 16 places can be taken in a group.
+The service supports atomic replacement of the file, which is read at boot time along the running operation.
 
-`scripts/system/run_server.sh` 会先读 `rtx4090/.env`（仅当 `ISAAC_SIM_DIR` 未设置），再读本目录 `.env`，
-使 gRPC 参数与引擎参数互不覆盖。
+`scripts/system/run_server.sh` will read `rtx4090/.env` first (only when `ISAAC_SIM_DIR` is not set) and then read this directory `.env`,
+The GRPC parameters and the engine parameters are not overlapping.
 
-## 与 HTTP 版的差异
+## Differences from HTTP
 
-| 维度 | HTTP 版 | gRPC 版 |
+| Dimension | HTTP version | GRPC edition |
 |------|---------|---------|
-| 协议 | JSON over HTTP | protobuf over HTTP/2 |
-| 默认端口 | 18409 | 18500 |
-| 引擎 | `RtxQueue` | 同一个 `RtxQueue` |
-| 产物目录 | `--output` 参数 | `RTX4090_GRPC_STATE_ROOT/jobs` |
-| Python 环境 | Isaac Python 3.12 | Isaac Python 3.12 + `runtime_python/` |
-| 服务发现 | 无 | gRPC 反射（grpcurl 可用） |
+| Agreement | JSON over HTTP | protobuf over HTTP/2 |
+| Default port | 18409 | 18500 |
+| Engine | `RtxQueue` | The same `RtxQueue` |
+| List of products | `--output` parameters | `RTX4090_GRPC_STATE_ROOT/jobs` |
+| Python Environment | Isaac Python 3.12 | Isaac Python 3.12 + `runtime_python/` |
+| Service discovery | No, not yet. | GRPC reflection (grpcurl is available) |
 
-## 说明
+## Explanation
 
-- **产物路径**：返回的是服务端本地绝对路径，gRPC 不传输文件本身。
-- **只支持 mesh 渲染**：RTX 后端不接受 `render.kind=gaussian`，会返回 `INVALID_ARGUMENT`。
-- **同一张卡不要双开**：gRPC 版与 HTTP 版同时跑时请用 `ISAAC_GPU` 错开。
-- **健康检查语义**：`Health` 始终返回响应，`status` 字段给出 `ready/initializing/failed`。
+- **Product path**: Returns are the absolute local path at the service end, and gRPC does not transfer the file itself.
+- **Supported only mesh rendering**: RTX back end does not accept `render.kind=gaussian` and returns `INVALID_ARGUMENT`.
+- ** Don't double open the same card**: use the `ISAAC_GPU` when running simultaneously with the HTTP version of the gRPC.
+- ** Health check syntax**: `Health` always returns a response, and `status` fields give `ready/initializing/failed`.
 
-## 常见问题
+## Frequently asked questions
 
-| 现象 | 原因与处理 |
+| The phenomenon | Causes and treatment |
 |------|-----------|
-| `Warning: running in conda env` | Isaac 的 `python.sh` 仅提示不中断；如遇异常先 `conda deactivate` |
-| `CUDA error 304 / Failed to query CUDA device count` | 当前进程拿不到 GPU 设备（受限容器、沙箱或驱动不可见），需在可访问 `/dev/nvidia*` 的普通 shell 中启动 |
-| `GLIBCXX_3.4.2x not found` | 父 shell 的 `LD_LIBRARY_PATH` 注入了旧版 `libstdc++`，启动前先 `unset LD_LIBRARY_PATH`，或只保留 `/usr/local/nvidia/lib*` |
-| `缺少 runtime_python` | 执行 `bash scripts/system/install_runtime_deps.sh` |
-| 端口被占用 | `--port` 换一个端口，或先停掉旧实例 |
-
+| `Warning: running in conda env` | Isaac's `python.sh` only suggests not to interrupt; if an abnormal occurrence occurs before `conda deactivate` |
+| `CUDA error 304 / Failed to query CUDA device count` | The current process does not have a GPU (limited container, sandbox or drive not visible) and needs to be started in the normal shell of the accessible `/dev/nvidia*`. |
+| `GLIBCXX_3.4.2x not found` | The `LD_LIBRARY_PATH` of the parent shell is injected into the older version of `libstdc++`, before the `unset LD_LIBRARY_PATH` starts, or only retains the `/usr/local/nvidia/lib*`. |
+| `Missing runtime_python` | It was executed. `bash scripts/system/install_runtime_deps.sh` |
+| Port occupied | `--port` Change a port or stop the old instance first |

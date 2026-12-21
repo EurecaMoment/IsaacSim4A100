@@ -1,3 +1,5 @@
+[Chinese translation](README_zh.md)
+
 # Foundation Falling Cube benchmark
 
 One cube falls onto a ground plane. Each frame completes physics and reads its position on the host. `--render` adds transform publication and a completed 1280 × 720 offscreen render inside the measured frame. Headless mode does not publish transforms.

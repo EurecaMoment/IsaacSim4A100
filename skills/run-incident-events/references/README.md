@@ -1,3 +1,5 @@
+[Chinese translation](README_zh.md)
+
 # References — run-incident-events
 
 Loaded on demand. Read `SKILL.md` first.

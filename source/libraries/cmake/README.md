@@ -1,3 +1,5 @@
+[Chinese translation](README_zh.md)
+
 # CMake helper reference
 
 Include `IsaacSimModule.cmake` once. Register distribution groups in dependency order, add each module directory

@@ -1,3 +1,5 @@
+[Chinese translation](README_zh.md)
+
 # Loading Extension
 To enable this extension, run Isaac Sim with the flags --ext-folder {path_to_ext_folder} --enable {ext_directory_name}
 The user will see the extension appear on the toolbar on startup with the title they specified in the Extension Generator
@@ -19,7 +21,7 @@ function while the timeline is playing (physics does not run while the timeline 
 The template is well documented and is meant to be self-explanatory to the user should they
 start reading the provided python files.  A short overview is also provided here:
 
-global_variables.py: 
+global_variables.py:
     A script that stores in global variables that the user specified when creating this extension such as the Title and Description.
 
 extension.py:

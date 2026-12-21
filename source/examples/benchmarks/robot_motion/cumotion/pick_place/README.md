@@ -1,3 +1,5 @@
+[Chinese translation](README_zh.md)
+
 # Pick Place benchmark
 
 One frame completes a controller update, a physics step, and transform publication.

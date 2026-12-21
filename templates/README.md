@@ -1,3 +1,5 @@
+[Chinese translation](README_zh.md)
+
 # Isaac Sim Extension Templates
 
 Create new Isaac Sim extensions from standardized templates using the `repo template` tool.

@@ -1,3 +1,5 @@
+[Chinese translation](README_zh.md)
+
 # Follow Trajectory benchmark
 
 One frame completes a controller update, a physics step, and transform publication.

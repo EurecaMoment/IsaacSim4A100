@@ -1,3 +1,5 @@
+[Chinese translation](README_zh.md)
+
 # Articulation State Reads benchmark
 
 The SimpleArticulation asset runs its revolute and prismatic velocity drives at 0.5 rad/s and 0.5 m/s. Each frame completes physics and reads joint positions, velocities, and projected joint forces on the host. The slider eventually reaches its limit.

@@ -1,3 +1,5 @@
+[Chinese translation](README_zh.md)
+
 # Docker Build Tools
 
 This directory contains scripts for building Docker images of Isaac Sim. The build process involves two main steps: preparing the build environment and building the Docker image.

@@ -1,3 +1,5 @@
+[Chinese translation](README_zh.md)
+
 # Rigid Body State Reads benchmark
 
 A spinning cube falls onto a ground plane. Each frame completes physics and reads position, orientation, linear velocity, and angular velocity on the host. This measures the public rigid-body path used by an IMU; it does not include tutorial-local filtering or sensor-frame algorithms.

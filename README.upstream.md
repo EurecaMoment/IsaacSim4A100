@@ -1,3 +1,5 @@
+[Chinese translation](README.upstream_zh.md)
+
 ![Isaac Sim](docs/readme/hero_shot_compressed.png)
 
 ---

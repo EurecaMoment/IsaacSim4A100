@@ -1,3 +1,5 @@
+[Chinese translation](README_zh.md)
+
 # OV SIM Python interfaces
 
 This directory defines the shared Python callable aliases for the OV SIM API. They are currently source-only: no

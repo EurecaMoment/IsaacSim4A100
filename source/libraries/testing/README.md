@@ -1,3 +1,5 @@
+[Chinese translation](README_zh.md)
+
 # Shared module testing infrastructure
 
 This directory provides reusable test support. Module-specific tests belong under each module: put C API tests in

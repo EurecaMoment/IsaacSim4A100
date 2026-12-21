@@ -1,3 +1,5 @@
+[Chinese translation](README_zh.md)
+
 # Isaac Sim libraries
 
 `source/libraries` is the home for Isaac Sim code that must work without Kit. It contains C and C++ libraries, pure

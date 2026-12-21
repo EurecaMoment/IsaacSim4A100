@@ -1,3 +1,5 @@
+[Chinese translation](README_zh.md)
+
 # Holonomic Drive benchmark
 
 The controller sets constant holonomic wheel targets during setup. One frame

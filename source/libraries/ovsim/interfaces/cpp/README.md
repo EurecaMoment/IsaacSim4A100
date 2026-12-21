@@ -1,3 +1,5 @@
+[Chinese translation](README_zh.md)
+
 # OV SIM C++ interfaces
 
 This directory defines the shared C++ function-signature aliases for the OV SIM API. It is source used by several

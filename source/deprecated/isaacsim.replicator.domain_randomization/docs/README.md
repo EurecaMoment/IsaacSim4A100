@@ -1,3 +1,5 @@
+[Chinese translation](README_zh.md)
+
 # isaacsim.replicator.domain_randomization
 
 > **Deprecated**: This extension is deprecated. Use

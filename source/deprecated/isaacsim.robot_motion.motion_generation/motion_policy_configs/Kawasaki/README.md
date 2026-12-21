@@ -1,3 +1,5 @@
+[Chinese translation](README_zh.md)
+
 The Kawasaki RS robot URDF files have all been modified such that the +X axis lies in front of the robot to fit with Isaac Sim convention.  This corresponds to the same change in each URDF:
 
 <joint name="world2base" type="fixed">
@@ -6,7 +8,7 @@ The Kawasaki RS robot URDF files have all been modified such that the +X axis li
     <origin rpy="0 0 -1.5707963267948966" xyz="0 0 0"/>
 </joint>
 
-from the original 
+from the original
 
 <joint name="world2base" type="fixed">
     <parent link="world"/>
@@ -24,4 +26,4 @@ The URDFs have also been modified to include a new frame in the center of the ro
 </joint>
 
 
-These modified URDF files were used to generate the Kawasaki RS USD files that are stored on the Nucleus Isaac Sim server.  
+These modified URDF files were used to generate the Kawasaki RS USD files that are stored on the Nucleus Isaac Sim server.
