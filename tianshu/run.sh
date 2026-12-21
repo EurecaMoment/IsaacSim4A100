@@ -9,7 +9,9 @@ export COREX_ROOT="${COREX_ROOT:-/usr/local/corex}"
 export LD_LIBRARY_PATH="$COREX_ROOT/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export PATH="$COREX_ROOT/bin:$PATH"
 export ISAACSIM_SCENE_ADMISSION_SECONDS="${ISAACSIM_SCENE_ADMISSION_SECONDS:-600}"
-export TIANSHU_CAMERA_LIBRARY="$root/libcamera-v5.so"
+# Keep the renderer with its checkout when different checkouts share a Python runtime.
+renderer_dir="$code/state/tianshu-runtime"
+export TIANSHU_CAMERA_LIBRARY="${TIANSHU_CAMERA_LIBRARY:-$renderer_dir/libcamera-v9-visibility.so}"
 export TIANSHU_PATH_BOUNCES="${TIANSHU_PATH_BOUNCES:-32}"
 export PYTHONPATH="$code:$code/a100:$code/rtx4090_grpc/generated${PYTHONPATH:+:$PYTHONPATH}"
 export A100SIM_ROOT="$root" A100SIM_STATE_ROOT="$state" A100SIM_LOCAL_STATE="$state"
@@ -21,12 +23,15 @@ python="$root/venv/bin/python"
 gateway="${TIANSHU_GRPC_PYTHON:-$root/grpc/bin/python}"
 uv_bin="${UV_BIN:-uv}"
 mkdir -p "$root" "$state"
-if [[ "$action" == prepare || "$action" == prepare-grpc ]]; then
-    if [[ "$action" == prepare ]]; then
-        if [[ ! -x "$python" ]]; then "$uv_bin" venv --python "${TIANSHU_PYTHON:-python3}" "$root/venv"; fi
-        "$uv_bin" pip install --python "$python" -r "$code/tianshu/requirements.txt"
+if [[ "$action" == prepare || "$action" == prepare-grpc || "$action" == build-camera ]]; then
+    if [[ "$action" != prepare-grpc ]]; then
+        if [[ "$action" == prepare ]]; then
+            if [[ ! -x "$python" ]]; then "$uv_bin" venv --python "${TIANSHU_PYTHON:-python3}" "$root/venv"; fi
+            "$uv_bin" pip install --python "$python" -r "$code/tianshu/requirements.txt"
+        fi
         gcc_lib="$(dirname "$(g++ -print-libgcc-file-name)")"
-        tmp="$(mktemp "$root/libcamera.XXXXXXXX.so")"
+        mkdir -p "$renderer_dir"
+        tmp="$(mktemp "$renderer_dir/libcamera.XXXXXXXX.so")"
         trap 'rm -f -- "$tmp"' EXIT
         "$COREX_ROOT/bin/clang++" -x ivcore --cuda-path="$COREX_ROOT" --cuda-gpu-arch=ivcore20 \
             --gcc-install-dir="$gcc_lib" -Wno-unknown-cuda-version -O2 -shared -fPIC \

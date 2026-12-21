@@ -123,7 +123,7 @@ def author_material(visual: Any, overrides: dict[str, Any], channels: dict[str, 
     UsdShade.MaterialBindingAPI.Apply(prim).Bind(material)
 
 
-def read_usd_material(prim: Any, *, vertex_color: bool = False, channels: tuple[str, ...] = ()) -> dict[str, Any]:
+def read_usd_material(prim: Any, *, vertex_color: bool = False, channels: tuple[str, ...] = (), textured_diffuse: bool = False, textured_normal: bool = False) -> dict[str, Any]:
     """Read the supported PreviewSurface subset, explicitly rejecting unknown shader networks."""
     import numpy as np
     from pxr import UsdGeom, UsdShade
@@ -139,6 +139,9 @@ def read_usd_material(prim: Any, *, vertex_color: bool = False, channels: tuple[
         for name in ("diffuseColor", "roughness", "metallic"):
             value = shader.GetInput(name)
             if value and value.HasConnectedSource():
+                if name == "diffuseColor" and textured_diffuse:
+                    overrides["base_color"] = [1., 1., 1.]
+                    continue
                 source = value.GetConnectedSource()[0]
                 reader = UsdShade.Shader(source.GetPrim())
                 expected = "displayColor" if name == "diffuseColor" else "a100sim:" + name
@@ -165,6 +168,8 @@ def read_usd_material(prim: Any, *, vertex_color: bool = False, channels: tuple[
             "useSpecularWorkflow": 0,
         }
         for name, default_value in unsupported.items():
+            if name == "normal" and textured_normal:
+                continue
             value = shader.GetInput(name)
             if value and (
                 value.HasConnectedSource() or (value.Get() is not None and not np.allclose(value.Get(), default_value))

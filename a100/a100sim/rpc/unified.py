@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import shutil
@@ -29,6 +30,9 @@ class UnifiedService(rpc.simulation_pb2_grpc.SimulationServiceServicer):
     def __init__(self, manager, handle_errors):
         self.manager = manager
         self.handle_errors = handle_errors
+        marker = os.environ.get("BENCHFORGE_ISAAC_DRAIN")
+        self.drain_marker = Path(marker).resolve() if marker else None
+        self.active_submissions = 0
 
     def _record(self, identity):
         if not re.fullmatch("[a-f0-9]{32}", identity):
@@ -110,6 +114,19 @@ class UnifiedService(rpc.simulation_pb2_grpc.SimulationServiceServicer):
                 worker = {}
                 ready = any(item.name == "simulate" and item.availability == legacy.AVAILABLE
                             for item in await backend.describe())
+            health_metadata = getattr(backend, "health_metadata", None)
+            metadata = list(health_metadata(workers)) if health_metadata else []
+            if self.drain_marker is not None:
+                drain = {
+                    "marker": str(self.drain_marker),
+                    "draining": self.drain_marker.is_file(),
+                    "active_submissions": self.active_submissions,
+                    "pending_jobs": sum(record["state"] in {"QUEUED", "RUNNING"}
+                                        for record in self.manager.records.values()),
+                }
+                metadata.append(("x-benchforge-isaac-drain", json.dumps(drain)))
+            if metadata:
+                await context.send_initial_metadata(metadata)
             records = self.manager.records.values()
             root = self.manager.settings.state_root
             variant = worker.get("render_variant") or os.environ.get("A100SIM_RENDER_VARIANT", "scalar_rgb")
@@ -185,29 +202,38 @@ class UnifiedService(rpc.simulation_pb2_grpc.SimulationServiceServicer):
 
     async def SubmitJob(self, request, context):
         async with self.handle_errors(context):
-            workload = request.WhichOneof("workload")
-            if workload == "simulation":
-                job = self.manager.submit_simulation(
-                    request.request_id,
-                    request.simulation,
-                    lambda: self._task(request.simulation),
-                )
-            elif workload == "native_task":
-                task = self._convert(request.native_task, legacy.SubmitTaskRequest)
-                identity = self._request_id(request.request_id, task.request_id)
-                task.request_id = identity
-                job = await self.manager.submit(task, snapshot_artifacts=True)
-            elif workload == "native_feature":
-                feature = self._convert(request.native_feature, legacy.FeatureRequest)
-                identity = self._request_id(request.request_id, feature.request_id)
-                feature.request_id = identity
-                resolve = getattr(self.manager.backend, "resolve_feature", resolve_feature)
-                job = await self.manager.submit(resolve(feature), snapshot_artifacts=True)
-            else:
-                raise ValueError("Exactly one simulation or native task is required")
-            record = self._record(job.job_id)
-            response = self._job(record)
-            return pb.JobHandle(id=job.job_id, state=response.state, queued_at=record["created_at_unix"])
+            if self.drain_marker is not None and self.drain_marker.is_file():
+                raise ServiceError(grpc.StatusCode.UNAVAILABLE, "This Isaac worker is draining")
+            self.active_submissions += 1
+            try:
+                return await self._submit_job(request)
+            finally:
+                self.active_submissions -= 1
+
+    async def _submit_job(self, request):
+        workload = request.WhichOneof("workload")
+        if workload == "simulation":
+            job = self.manager.submit_simulation(
+                request.request_id,
+                request.simulation,
+                lambda: self._task(request.simulation),
+            )
+        elif workload == "native_task":
+            task = self._convert(request.native_task, legacy.SubmitTaskRequest)
+            identity = self._request_id(request.request_id, task.request_id)
+            task.request_id = identity
+            job = await self.manager.submit(task, snapshot_artifacts=True)
+        elif workload == "native_feature":
+            feature = self._convert(request.native_feature, legacy.FeatureRequest)
+            identity = self._request_id(request.request_id, feature.request_id)
+            feature.request_id = identity
+            resolve = getattr(self.manager.backend, "resolve_feature", resolve_feature)
+            job = await self.manager.submit(resolve(feature), snapshot_artifacts=True)
+        else:
+            raise ValueError("Exactly one simulation or native task is required")
+        record = self._record(job.job_id)
+        response = self._job(record)
+        return pb.JobHandle(id=job.job_id, state=response.state, queued_at=record["created_at_unix"])
 
     async def GetJob(self, request, context):
         async with self.handle_errors(context):

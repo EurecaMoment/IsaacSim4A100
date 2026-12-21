@@ -52,6 +52,8 @@ PREVIEW_PARAMETER_SCHEMA = {
 class SceneBackend(SimulatorBackend):
     """Use the existing gateway's durable jobs and artifact download contract."""
 
+    supports_retained_interaction = False
+
     def __init__(self, settings: Settings) -> None:
         super().__init__(settings)
         settings.backend_urls["scenes"] = require_worker_url(os.environ["A100SIM_SCENE_URL"])
@@ -59,6 +61,8 @@ class SceneBackend(SimulatorBackend):
             settings.backend_urls["retained_scenes"] = require_worker_url(os.environ["A100SIM_RETAINED_SCENE_URL"])
         self.assets = AssetStore(settings.asset_root, settings.max_upload_bytes)
         for name, scope in OPERATIONS.items():
+            if name == "physics.act" and not self.supports_retained_interaction:
+                continue
 
             async def handler(arguments: dict[str, Any], directory: Path, operation: str = name) -> dict[str, Any]:
                 return await self.scene_task(operation, arguments, directory)
@@ -182,33 +186,41 @@ class SceneBackend(SimulatorBackend):
             raise ValueError("Unknown scene operation")
         if {"operation", "source_path"} & arguments.keys():
             raise ValueError("operation and source_path are reserved worker fields")
-        payload = dict(arguments)
-        if operation == "asset.import":
-            source = payload.pop("source", None)
-            if not isinstance(source, dict) or set(source) != {"asset_id", "relative_path"}:
-                raise ValueError("source requires asset_id and relative_path")
-            payload["source_path"] = str(self.assets.resolve(**source))
         worker = (
             "retained_scenes"
             if operation == "scene.capture"
-            and "camera_views" in payload
+            and "camera_views" in arguments
             and "retained_scenes" in self.settings.backend_urls
             else "scenes"
         )
-        accepted = await self._request(worker, "/scene", {**payload, "operation": operation},
-                                       timeout=float(os.environ.get("ISAACSIM_SCENE_ADMISSION_SECONDS", "40")))
-        job_id = accepted["id"]
-        # Once accepted, retain the upstream identity and never submit it again.
-        receipt = {"id": job_id, "operation": operation}
-        if worker != "scenes":
-            receipt["worker"] = worker
-        persist(directory / "scene-worker.json", receipt)
+        receipt_path = directory / "scene-worker.json"
+        if receipt_path.is_file():
+            receipt = json.loads(receipt_path.read_text(encoding="utf8"))
+            if receipt.get("operation") != operation or not isinstance(receipt.get("id"), str):
+                raise ValueError("Retained scene receipt does not match this operation")
+            job_id = receipt["id"]
+            worker = receipt.get("worker", worker)
+        else:
+            payload = dict(arguments)
+            if operation == "asset.import":
+                source = payload.pop("source", None)
+                if not isinstance(source, dict) or set(source) != {"asset_id", "relative_path"}:
+                    raise ValueError("source requires asset_id and relative_path")
+                payload["source_path"] = str(self.assets.resolve(**source))
+            accepted = await self._request(worker, "/scene", {**payload, "operation": operation},
+                                           timeout=float(os.environ.get("ISAACSIM_SCENE_ADMISSION_SECONDS", "40")))
+            job_id = accepted["id"]
+            # Once accepted, retain the upstream identity and never submit it again.
+            receipt = {"id": job_id, "operation": operation}
+            if worker != "scenes":
+                receipt["worker"] = worker
+            persist(receipt_path, receipt)
+        observation_path = directory / "scene-observation.json"
+        if not observation_path.is_file():
+            persist(observation_path, {"id": job_id, "arguments": arguments})
         try:
-            async with asyncio.timeout(OBSERVATION_TIMEOUT_SECONDS):
-                publish = (
-                    simulation_progress.get() if operation == "scene.capture" and "camera_views" in payload else None
-                )
-                return await self._observe_scene(job_id, publish, worker)
+            publish = simulation_progress.get() if operation == "scene.capture" and "camera_views" in arguments else None
+            return await self._observe_scene(job_id, publish, worker)
         except TimeoutError as error:
             persist(directory / "scene-worker.json", {**receipt, "observation": "deadline_exceeded", "retained": True})
             raise ServiceError(
@@ -232,13 +244,14 @@ class SceneBackend(SimulatorBackend):
             if remaining <= 0:
                 break
             try:
-                value = await self._request(
-                    worker,
-                    f"/jobs/{job_id}?wait_ms=1000" + (f"&after_views={published_count}" if publish else ""),
-                    timeout=min(POLL_TIMEOUT_SECONDS, remaining),
-                )
-            except ServiceError as error:
-                if error.code not in TRANSIENT_OBSERVATION_CODES:
+                async with asyncio.timeout(min(POLL_TIMEOUT_SECONDS, remaining)):
+                    value = await self._request(
+                        worker,
+                        f"/jobs/{job_id}?wait_ms=1000" + (f"&after_views={published_count}" if publish else ""),
+                        timeout=min(POLL_TIMEOUT_SECONDS, remaining),
+                    )
+            except (ServiceError, TimeoutError) as error:
+                if isinstance(error, ServiceError) and error.code not in TRANSIENT_OBSERVATION_CODES:
                     raise
                 # A busy scene thread can miss the HTTP deadline while the GPU
                 # succeeds. Retry this read, never repeat the accepted mutation.
@@ -246,13 +259,18 @@ class SceneBackend(SimulatorBackend):
                 retry_delay = min(2.0, retry_delay * 2)
                 continue
             retry_delay = 0.25
+            state = value.get("state")
+            if state not in ("queued", "running", "succeeded", "failed", "interrupted"):
+                raise ServiceError(grpc.StatusCode.INTERNAL, "Invalid scene worker job status")
+            # A queued or running worker job can remain healthy for hours.
+            deadline = time.monotonic() + OBSERVATION_TIMEOUT_SECONDS
             ready = value.get("ready_capture")
             if publish and ready and len(ready["frames"]) > published_count:
                 await publish({"ready_capture": ready, "worker_id": job_id})
                 published_count = len(ready["frames"])
-            if value["state"] == "succeeded":
+            if state == "succeeded":
                 return value["result"]
-            if value["state"] in {"failed", "interrupted"}:
+            if state in {"failed", "interrupted"}:
                 raise ServiceError(grpc.StatusCode.FAILED_PRECONDITION, value.get("error", "Scene worker failed"))
             await asyncio.sleep(min(0.01, max(0, deadline - time.monotonic())))
         raise TimeoutError("Scene observation budget expired")

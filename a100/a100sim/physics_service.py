@@ -5,6 +5,8 @@ main thread. Requests contain scene data, never shell commands or Python code.
 """
 from __future__ import annotations
 
+from .annotation_archive import load_archive
+
 import argparse
 import json
 import time
@@ -219,7 +221,7 @@ class PhysicsQueue(JobQueue):
             row = {"image": str(picture)}
             annotation = frame.get("annotations")
             if annotation:
-                with np.load(annotation["arrays"], allow_pickle=False) as arrays:
+                with load_archive(annotation["arrays"]) as arrays:
                     for source, key in (("depth_m", "depth_m"), ("semantic_id", "semantic_ids"),
                                         ("instance_id", "instance_ids")):
                         path = destination / f"{key}.npy"

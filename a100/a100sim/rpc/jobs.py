@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import shutil
 import sqlite3
 import time
@@ -23,6 +24,7 @@ from a100sim.rpc.config import Settings
 from a100sim.rpc.errors import ServiceError
 from a100sim.rpc.storage import ArtifactStore, AssetStore
 from a100sim.rpc.v1 import simulator_pb2 as pb
+from a100sim.scenes.contracts import OPERATIONS
 
 LOGGER = logging.getLogger(__name__)
 TERMINAL = {"SUCCEEDED", "FAILED", "CANCELLED", "INTERRUPTED"}
@@ -53,6 +55,14 @@ class JobManager:
         self.downloads: dict[str, int] = {}
         for identity, text in self.database.execute("SELECT id, record FROM jobs").fetchall():
             record = json.loads(text)
+            self.records[identity] = record
+            self.request_ids[record["request_id"]] = identity
+            interrupted = record["state"] == "INTERRUPTED" and record.get("failure", {}).get("code") == "ABORTED"
+            if record["state"] not in TERMINAL or interrupted:
+                recovered = self._recover_scene_observation(record)
+                if recovered is not None and not self.queue.full():
+                    self._enqueue_scene_observation(record, recovered)
+                    continue
             if record["state"] not in TERMINAL:
                 record.update(
                     state="INTERRUPTED",
@@ -60,8 +70,6 @@ class JobManager:
                     failure={"code": "ABORTED", "message": "Gateway restarted; task was not replayed"},
                 )
                 self._persist(record)
-            self.records[identity] = record
-            self.request_ids[record["request_id"]] = identity
 
     async def start(self) -> None:
         """Open the backend and start bounded dispatch workers."""
@@ -76,7 +84,7 @@ class JobManager:
             worker.cancel()
         await asyncio.gather(*self.workers, return_exceptions=True)
         for record in self.records.values():
-            if record["state"] not in TERMINAL:
+            if record["state"] not in TERMINAL and self._recover_scene_observation(record) is None:
                 self._update(
                     record,
                     state="INTERRUPTED",
@@ -97,6 +105,44 @@ class JobManager:
         record.update(values)
         record["revision"] += 1
         self._persist(record)
+
+    def _scene_receipt(self, record: dict[str, Any]) -> dict[str, Any] | None:
+        operation = record["operation"].removeprefix("extension.")
+        if operation not in OPERATIONS or operation == record["operation"]:
+            return None
+        directory = self.settings.state_root / "workflows" / record["job_id"]
+        try:
+            receipt = json.loads((directory / "scene-worker.json").read_text(encoding="utf8"))
+        except (OSError, ValueError):
+            return None
+        if isinstance(receipt, dict) and receipt.get("operation") == operation:
+            identity = receipt.get("id")
+            if isinstance(identity, str) and re.fullmatch(r"[a-f0-9]{32}", identity):
+                return receipt
+        return None
+
+    def _recover_scene_observation(self, record: dict[str, Any]) -> Task | None:
+        receipt = self._scene_receipt(record)
+        if receipt is None:
+            return None
+        directory = self.settings.state_root / "workflows" / record["job_id"]
+        try:
+            snapshot = json.loads((directory / "scene-observation.json").read_text(encoding="utf8"))
+        except (OSError, ValueError):
+            return None
+        if isinstance(snapshot, dict) and snapshot.get("id") == receipt["id"]:
+            arguments = snapshot.get("arguments")
+            if isinstance(arguments, dict):
+                return Task(record["operation"], arguments)
+        return None
+
+    def _enqueue_scene_observation(self, record: dict[str, Any], task: Task) -> None:
+        identity = record["job_id"]
+        self.tasks[identity] = task
+        record.pop("finished_at", None)
+        self._update(record, state="QUEUED", failure={},
+                     resumed_observations=record.get("resumed_observations", 0) + 1)
+        self.queue.put_nowait(identity)
 
     def get_record(self, identity: str) -> dict[str, Any]:
         """Read a retained job or raise a stable NOT_FOUND error."""
@@ -150,6 +196,16 @@ class JobManager:
             record = self.records[previous]
             if record["digest"] != digest:
                 raise ServiceError(grpc.StatusCode.ALREADY_EXISTS, "request_id was already used for a different task")
+            failure = record.get("failure", {})
+            observation_ended = (
+                record["state"] == "FAILED" and failure.get("code") == "DEADLINE_EXCEEDED"
+            ) or (record["state"] == "INTERRUPTED" and failure.get("code") == "ABORTED")
+            if observation_ended:
+                receipt = self._scene_receipt(record)
+                if receipt and (record["state"] == "INTERRUPTED" or receipt.get("retained") is True):
+                    if self.queue.full():
+                        raise ServiceError(grpc.StatusCode.RESOURCE_EXHAUSTED, "Gateway observation queue is full")
+                    self._enqueue_scene_observation(record, decode_task())
             return self.encode(record)
         task = decode_task()
         if unified and shutil.disk_usage(self.settings.state_root).free < self.settings.min_free_bytes:
@@ -180,7 +236,8 @@ class JobManager:
         """Cancel only work that has not been dispatched to any simulator worker."""
         async with self.changed:
             record = self.get_record(identity)
-            if record["state"] == "RUNNING":
+            accepted_scene = record["state"] == "QUEUED" and record.get("resumed_observations")
+            if record["state"] == "RUNNING" or accepted_scene:
                 raise ServiceError(
                     grpc.StatusCode.FAILED_PRECONDITION,
                     "Running simulator work cannot be safely cancelled; observe its job to completion",
@@ -252,7 +309,8 @@ class JobManager:
                                    (frame["annotations"]["arrays"], f"view_{index}-annotations.npz"),
                                    (frame["annotations"]["labels"], f"view_{index}-labels.json")):
                 output = self.artifacts.validate(path)
-                if output.name != filename or output.parent.name != value["worker_id"] or output.stat().st_size == 0:
+                valid_names = {filename, filename + ".zst"} if filename.endswith("-annotations.npz") else {filename}
+                if output.name not in valid_names or output.parent.name != value["worker_id"] or output.stat().st_size == 0:
                     raise ValueError("Incomplete or misplaced capture artifact")
         directory = self.settings.state_root / "downloads" / record["job_id"]
         existing = record.get("artifacts", [])

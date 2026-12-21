@@ -6,7 +6,7 @@ These are custom Mitsuba outputs. They do not invoke RTX sensors or Replicator.
 from __future__ import annotations
 
 import json
-import zipfile
+from .annotation_archive import write_archive
 from pathlib import Path
 from typing import Any
 
@@ -188,18 +188,13 @@ def read_primary_surfaces(scene, stage, sources, camera_world, sensor=None, surf
     return arrays, metadata
 
 
-def write_primary_surfaces(prefix, arrays, metadata):
+def write_primary_surfaces(prefix, arrays, metadata, *, use_zstd=False):
     """Encode completed host arrays, labels and previews without a render context."""
     import numpy as np
     from PIL import Image
 
     labels, classes = metadata["instances"], metadata["classes"]
-    # Keep the same lossless .npy members and avoid high deflate effort in the capture loop.
-    with zipfile.ZipFile(str(prefix) + "-annotations.npz", "w",
-                         compression=zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
-        for name, array in arrays.items():
-            with archive.open(name + ".npy", "w", force_zip64=True) as member:
-                np.lib.format.write_array(member, array, allow_pickle=False)
+    archive = write_archive(str(prefix) + "-annotations.npz", arrays, use_zstd=use_zstd)
     Path(str(prefix) + "-labels.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     valid_np, depth_np = arrays["valid"], arrays["depth_m"]
     scaled = np.zeros_like(depth_np)
@@ -215,7 +210,7 @@ def write_primary_surfaces(prefix, arrays, metadata):
     colors[~valid_np] = 0
     Image.fromarray(colors).save(str(prefix) + "-instances.png", compress_level=1)
     return {
-        "arrays": str(prefix) + "-annotations.npz",
+        "arrays": archive,
         "labels": str(prefix) + "-labels.json",
         "depth_preview": str(prefix) + "-depth.png",
         "normal_preview": str(prefix) + "-normals.png",

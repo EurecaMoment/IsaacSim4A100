@@ -21,6 +21,19 @@ class FrozenCameraTests(unittest.TestCase):
     def setUp(self):
         self.view = {"id": "top/right", "position": [1, 2, 3], "target": [1, 2, 0]}
 
+    @unittest.skipUnless(Usd, "requires OpenUSD")
+    def test_fresh_camera_retains_photographic_controls(self):
+        stage = Usd.Stage.CreateInMemory()
+        view = {"id": "photo", "position": [2, -2, 2], "target": [0, 0, 0],
+                "exposure": {"compensation_ev": -.5, "f_stop": 6.3, "time_seconds": .0125,
+                             "iso": 320, "responsivity": .85}}
+        with capture_camera_views(stage, {"camera_views": [view]}) as (paths, ids):
+            camera = UsdGeom.Camera(stage.GetPrimAtPath(paths[0]))
+            expected = 2 ** -.5 * .0125 * 320 / 100 * .85 / 6.3 ** 2
+            self.assertAlmostEqual(camera.ComputeLinearExposureScale(), expected, places=9)
+            self.assertEqual(ids, ["photo"])
+        self.assertFalse(stage.GetPrimAtPath(paths[0]))
+
     def test_capture_selector_schema_and_session_state(self):
         schema = PARAMETER_SCHEMAS["scene.capture"]
         self.assertEqual(schema["oneOf"], [{"required": ["cameras"]}, {"required": ["camera_views"]}])

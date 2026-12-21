@@ -5,7 +5,25 @@ from __future__ import annotations
 from typing import Any
 
 import numpy as np
-from pxr import Gf, Usd, UsdGeom, UsdPhysics
+from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
+
+
+def flatten_retaining_inactive(stage: Usd.Stage) -> Sdf.Layer:
+    """Retain authored dormant objects across the physics snapshot."""
+    flattened = stage.Flatten()
+    root = stage.GetRootLayer()
+
+    def restore(spec):
+        if spec.HasInfo('active') and not spec.active:
+            if not flattened.GetPrimAtPath(spec.path):
+                Sdf.CopySpec(root, spec.path, flattened, spec.path)
+            return
+        for child in spec.nameChildren:
+            restore(child)
+
+    for spec in root.rootPrims:
+        restore(spec)
+    return flattened
 
 
 def snapshot_physics(stage: Usd.Stage, bodies: list[dict[str, Any]]) -> Usd.Stage:
@@ -15,7 +33,7 @@ def snapshot_physics(stage: Usd.Stage, bodies: list[dict[str, Any]]) -> Usd.Stag
     semantics. Parents are updated before children so world poses remain exact.
     The running physics stage is never teleported or modified by this writer.
     """
-    snapshot = Usd.Stage.Open(stage.Flatten())
+    snapshot = Usd.Stage.Open(flatten_retaining_inactive(stage))
     cache = UsdGeom.XformCache(Usd.TimeCode.Default())
     prepared = []
     for body in bodies:

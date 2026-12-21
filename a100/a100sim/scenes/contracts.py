@@ -10,9 +10,33 @@ from typing import Any
 
 __all__ = ["OPERATIONS", "PARAMETER_SCHEMAS"]
 
+OPERATION = "physics.act"
+PATH = {"type": "string", "pattern": "^/"}
+INDEX = {"type": "integer", "minimum": 0, "maximum": 64}
+CONTROL_SCHEMA = {
+    "type": "object", "additionalProperties": False,
+    "properties": {
+        "session_id": {"type": "string", "pattern": "^[a-f0-9]{32}$"},
+        "step_index": INDEX, "expected_state_version": INDEX,
+        "joint_path": PATH, "articulation_path": PATH, "camera_path": PATH,
+        "action": {
+            "type": "object", "additionalProperties": False, "required": ["action"],
+            "properties": {
+                "action": {"enum": ["initialize", "wait", "joint_target"]},
+                "target": {"type": "number"},
+            },
+        },
+        "physics_steps": {"type": "integer", "minimum": 0, "maximum": 240},
+    },
+    "required": ["session_id", "step_index", "expected_state_version", "joint_path",
+                 "articulation_path", "camera_path", "action", "physics_steps"],
+}
+
+
 OPERATIONS: dict[str, str] = {
     "asset.import": "Import an uploaded USD into a retained independent scene session",
     "scene.edit": "Apply bounded transforms and supported scalar attributes before simulation",
+    OPERATION: "Advance a controlled joint and checkpoint its CPU PhysX state",
     "physics.step": "Advance and retain one scene using CUDA PhysX",
     "world.observe": "Read measured CUDA body velocities from the last physics step",
     "scene.inspect": "Read paged USD hierarchy, world transforms and collider attributes",
@@ -47,6 +71,7 @@ def _vector(default: list[int], description: str) -> dict[str, Any]:
 
 
 PARAMETER_SCHEMAS: dict[str, dict[str, Any]] = {
+    OPERATION: CONTROL_SCHEMA,
     "asset.import": _object(
         {
             "session_id": _SESSION_ID,
@@ -61,6 +86,7 @@ PARAMETER_SCHEMAS: dict[str, dict[str, Any]] = {
                 ["asset_id", "relative_path"],
             ),
             "path": {**_PRIM_PATH, "default": "/World/Scene"},
+            "preserve_articulation": {"type": "boolean", "description": "Keep an authored metre-scale Z-up articulation."},
             "fix_base": {
                 "type": "boolean",
                 "description": (
@@ -107,12 +133,18 @@ PARAMETER_SCHEMAS: dict[str, dict[str, Any]] = {
                 "description": "Apply changes in order. Any edit invalidates the retained physics observation.",
                 "items": {
                     "oneOf": [
+                        _object({"op": {"enum": ["object_presence"]}, "path": _PRIM_PATH,
+                                 "present": {"type": "boolean"}}, ["op", "path", "present"]),
+                        _object({"op": {"enum": ["mount_camera"]}, "path": _PRIM_PATH,
+                                 "carrier_path": _PRIM_PATH}, ["op", "path", "carrier_path"]),
                         _object(
                             {
                                 "op": {"type": "string", "enum": ["transform"]},
                                 "path": _PRIM_PATH,
                                 "translation": _vector([0, 0, 0], "Translation in stage meters."),
-                                "rotation_deg": _vector([0, 0, 0], "XYZ Euler rotation in degrees."),
+                                "rotation_deg": _vector([0, 0, 0], "XYZ Euler rotation in degrees. "
+                                                        "Omit rotation and scale in a translation-only camera "
+                                                        "edit to retain the current camera orientation."),
                                 "scale": _vector([1, 1, 1], "Scale along each axis."),
                             },
                             ["op", "path"],
@@ -152,6 +184,7 @@ PARAMETER_SCHEMAS: dict[str, dict[str, Any]] = {
                 "items": _PRIM_PATH,
                 "description": "Omit for all measured rigid bodies. Run physics.step after the last scene mutation.",
             },
+            "inventory": {"type": "boolean", "description": "Return the complete active native object inventory."},
             "imu": {"type": "boolean", "enum": [False], "default": False},
             "contacts": {"type": "boolean", "enum": [False], "default": False},
         },
@@ -200,6 +233,17 @@ PARAMETER_SCHEMAS: dict[str, dict[str, Any]] = {
                         "target": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
                         "focal_length_mm": {"type": "number", "exclusiveMinimum": 0, "default": 24},
                         "horizontal_aperture_mm": {"type": "number", "exclusiveMinimum": 0, "default": 36},
+                        "exposure": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {
+                                "compensation_ev": {"type": "number"},
+                                "f_stop": {"type": "number", "exclusiveMinimum": 0},
+                                "time_seconds": {"type": "number", "minimum": 0},
+                                "iso": {"type": "number", "minimum": 0},
+                                "responsivity": {"type": "number", "minimum": 0},
+                            },
+                        },
                     },
                     ["id", "position", "target"],
                 ),
@@ -207,6 +251,11 @@ PARAMETER_SCHEMAS: dict[str, dict[str, Any]] = {
             "size": {"type": "integer", "minimum": 64, "maximum": 2048, "default": 768},
             "spp": {"type": "integer", "minimum": 1, "maximum": 1024, "default": 32},
             "annotations": {"type": "boolean", "default": True},
+            "sensor_carriers": {
+                "type": "object", "minProperties": 1, "maxProperties": 32,
+                "additionalProperties": _PRIM_PATH,
+                "description": "Map authored cameras to movable native rigid bodies for embodied sensor observations.",
+            },
             "gpu_strategy": {
                 "type": "string",
                 "enum": ["view_parallel", "sample_parallel"],

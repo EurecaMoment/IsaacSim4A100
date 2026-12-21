@@ -237,7 +237,29 @@ def native_surface(
             "material": surface,
         }
     emitter = None
-    if source == "MI_Clock" and orm:
+    if omni and input_value(shader, "enable_opacity", False):
+        alpha = float(input_value(shader, "opacity_constant", 1))
+        path = texture_path(shader, "opacity_texture") if input_value(shader, "enable_opacity_texture", False) else None
+        mode = input_value(shader, "benchforge_alpha_mode", "MASK")
+        if mode == "MASK":
+            cutoff = float(input_value(shader, "opacity_threshold", .5))
+            if path:
+                data = (_RAW_SAMPLES[pixels(path)[:, :, 3:4]] * alpha >= cutoff).astype(np.float32)
+                opacity = {"type": "bitmap", "bitmap": mi.Bitmap(data), "raw": True, "filter_type": "nearest"}
+            else:
+                opacity = float(alpha >= cutoff)
+        else:
+            opacity = bitmap(path, channel=3, raw=True, multiply=alpha) if path else alpha
+        surface = {"type": "mask", "opacity": opacity, "material": surface}
+    if omni and input_value(shader, "enable_emission", False):
+        color = np.asarray(input_value(shader, "emissive_color", [0, 0, 0]))[:3]
+        gain = float(input_value(shader, "emissive_intensity", 1))
+        radiance = (color * gain).tolist()
+        if any(radiance):
+            path = texture_path(shader, "emissive_color_texture")
+            emitter = {"type": "area", "radiance": (bitmap(path, multiply=radiance) if path
+                       else {"type": "rgb", "value": radiance})}
+    elif source == "MI_Clock" and orm:
         color = np.asarray(input_value(shader, "EmissionColor", [0, 0, 0]))[:3]
         intensity = float(input_value(shader, "EmissionIntensity", 0))
         if intensity > 0 and color.max() > 0:

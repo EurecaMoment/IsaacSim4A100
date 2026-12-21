@@ -170,6 +170,98 @@ class SceneTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(call.args[1].startswith("/jobs/" + "b" * 32) for call in calls[1:]))
         self.assertEqual([call.args[0] for call in sleep.await_args_list], [0.25, 0.5, 0.01])
 
+    async def test_retained_capture_receipt_only_resumes_status_observation(self) -> None:
+        receipt = {"id": "b" * 32, "operation": "scene.capture", "retained": True,
+                   "observation": "deadline_exceeded"}
+        (self.root / "scene-worker.json").write_text(json.dumps(receipt))
+        self.backend._request = AsyncMock(return_value={"state": "succeeded", "result": {"frames": []}})
+        result = await self.backend.scene_task("scene.capture", {"session_id": "a" * 32}, self.root)
+        self.assertEqual(result, {"frames": []})
+        self.backend._request.assert_awaited_once()
+        self.assertTrue(self.backend._request.call_args.args[1].startswith("/jobs/" + "b" * 32))
+
+    async def test_running_capture_renews_its_observation_budget(self) -> None:
+        polls = 0
+        async def request(_worker, route, _payload=None, **_options):
+            nonlocal polls
+            if route == "/scene":
+                return {"id": "b" * 32}
+            polls += 1
+            return {"state": "succeeded", "result": {"frames": []}} if polls == 4 else {"state": "running"}
+        self.backend._request = AsyncMock(side_effect=request)
+        with (patch("a100sim.rpc.scenes.OBSERVATION_TIMEOUT_SECONDS", .04),
+              patch("a100sim.rpc.scenes.time") as clock):
+            clock.monotonic.side_effect = lambda: polls * .025
+            async with asyncio.timeout(1):
+                result = await self.backend.scene_task("scene.capture", {"session_id": "a" * 32}, self.root)
+        self.assertEqual(result, {"frames": []})
+        self.assertEqual(sum(call.args[1] == "/scene" for call in self.backend._request.await_args_list), 1)
+        self.assertEqual(polls, 4)
+
+    async def test_queued_asset_import_renews_its_observation_budget(self) -> None:
+        polls = 0
+        (self.root / "scene-worker.json").write_text(json.dumps({"id": "b" * 32, "operation": "asset.import"}))
+
+        async def request(_worker, route, _payload=None, **_options):
+            nonlocal polls
+            self.assertTrue(route.startswith("/jobs/" + "b" * 32))
+            polls += 1
+            return {"state": "succeeded", "result": {"imported": True}} if polls == 4 else {"state": "queued"}
+
+        self.backend._request = AsyncMock(side_effect=request)
+        with (patch("a100sim.rpc.scenes.OBSERVATION_TIMEOUT_SECONDS", .04),
+              patch("a100sim.rpc.scenes.time") as clock):
+            clock.monotonic.side_effect = lambda: polls * .025
+            async with asyncio.timeout(1):
+                result = await self.backend.scene_task("asset.import", {}, self.root)
+        self.assertEqual(result, {"imported": True})
+        self.assertEqual(polls, 4)
+
+    async def test_same_gateway_request_resumes_a_retained_observation(self) -> None:
+        manager = JobManager(self.settings, self.backend)
+        self.addCleanup(manager.database.close)
+        request = pb.SubmitTaskRequest(request_id="retained-capture")
+        request.extension.operation = "scene.capture"
+        request.extension.arguments.update({"session_id": "a" * 32})
+        original = await manager.submit(request)
+        manager.queue.get_nowait()
+        manager.queue.task_done()
+        manager._update(manager.records[original.job_id], state="FAILED",
+                        failure={"code": "DEADLINE_EXCEEDED", "message": "retained"})
+        directory = self.settings.state_root / "workflows" / original.job_id
+        directory.mkdir(parents=True)
+        (directory / "scene-worker.json").write_text(json.dumps(
+            {"id": "b" * 32, "operation": "scene.capture", "retained": True}))
+        resumed = await manager.submit(request)
+        self.assertEqual(resumed.job_id, original.job_id)
+        self.assertEqual(resumed.state, pb.QUEUED)
+        self.assertEqual(manager.queue.get_nowait(), original.job_id)
+        self.assertEqual(manager.records[original.job_id]["resumed_observations"], 1)
+
+    async def test_gateway_restart_reattaches_a_retained_asset_import(self) -> None:
+        first_manager = JobManager(self.settings, self.backend)
+        request = pb.SubmitTaskRequest(request_id="retained-import")
+        request.extension.operation = "asset.import"
+        original = await first_manager.submit(request)
+        first_manager._update(first_manager.records[original.job_id], state="INTERRUPTED",
+                              failure={"code": "ABORTED", "message": "Gateway stopped"})
+        directory = self.settings.state_root / "workflows" / original.job_id
+        directory.mkdir(parents=True)
+        (directory / "scene-worker.json").write_text(json.dumps({"id": "b" * 32, "operation": "asset.import"}))
+        (directory / "scene-observation.json").write_text(json.dumps({"id": "b" * 32, "arguments": {}}))
+        first_manager.database.close()
+
+        manager = JobManager(self.settings, self.backend)
+        self.addCleanup(manager.database.close)
+        recovered = manager.records[original.job_id]
+        self.assertEqual(recovered["state"], "QUEUED")
+        self.assertEqual(manager.queue.get_nowait(), original.job_id)
+        self.assertEqual(manager.tasks[original.job_id].operation, "extension.asset.import")
+        self.assertEqual(manager.tasks[original.job_id].arguments, {})
+        with self.assertRaises(ServiceError) as failure:
+            await manager.cancel(original.job_id)
+        self.assertEqual(failure.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+
     async def test_observation_deadline_retains_job_without_resubmitting(self) -> None:
         calls = []
 

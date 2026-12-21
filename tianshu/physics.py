@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import numpy as np
-from pxr import UsdPhysics
+from pxr import Usd, UsdPhysics
 
 
 class BodyArray:
@@ -44,7 +44,7 @@ class ScenePhysics:
     device = "cpu"
     schemas_registered = False
 
-    def __init__(self, stage):
+    def __init__(self, stage, contact_paths=()):
         import ovstage
         from ovphysx import PhysX
         from ovphysx.population import physics_population_descs
@@ -56,7 +56,7 @@ class ScenePhysics:
             ovstage.population.register_usd_schemas([str(p) for p in physx_schema_paths()])
             type(self).schemas_registered = True
         self.directory = TemporaryDirectory(prefix="ovphysx-")
-        self.stage = self.sim = None
+        self.stage = self.sim = self.contact_binding = None
         self.attached = False
         self.values = {}
         self.view = self
@@ -66,23 +66,87 @@ class ScenePhysics:
             if p.HasAPI(UsdPhysics.RigidBodyAPI) and UsdPhysics.RigidBodyAPI(p).GetRigidBodyEnabledAttr().Get()
         ]
         try:
-            path = Path(self.directory.name) / "physics.usdc"
-            stage.Flatten().Export(str(path))
+            path = self.physics_source(stage, contact_paths)
             self.stage = ovstage.Stage("tianshu-physics")
             ovstage.population.open_usd_with_desc(
                 self.stage,
                 str(path),
                 ordinal=1,
                 time=ovstage.population.DEFAULT_TIME,
-                descs=physics_population_descs(rendering=True),
+                descs=physics_population_descs(),
             )
             self.stage.advance_write_floor(ordinal=1).wait()
             self.sim = PhysX()
             self.sim.wait_task(self.sim.attach_ovstage(self.stage, read_ordinal=1))
             self.attached = True
+            if contact_paths:
+                self.contact_binding = self.sim.create_contact_binding(
+                    sensor_patterns=list(contact_paths), max_contact_data_count=16384
+                )
+                if set(self.contact_binding.sensor_paths) != set(contact_paths):
+                    raise ValueError("A requested contact-report body is absent from CPU PhysX")
         except BaseException:
             self.close()
             raise
+
+    def physics_source(self, stage, contact_paths):
+        root = stage.GetRootLayer()
+        session = stage.GetSessionLayer()
+        # Retained sessions already have one composed layer on disk. Reuse it
+        # when opening the file again would reproduce the same physics inputs.
+        if (not contact_paths and root.realPath and not root.dirty and session.empty
+                and set(stage.GetUsedLayers()) == {root, session}
+                and not stage.GetMutedLayers()
+                and stage.GetLoadRules() == Usd.StageLoadRules.LoadAll()
+                and stage.GetPopulationMask() == Usd.StagePopulationMask.All()):
+            return root.realPath
+
+        path = Path(self.directory.name) / "physics.usdc"
+        if not stage.Flatten().Export(str(path)):
+            raise OSError("Could not export the CPU physics stage")
+        if contact_paths:
+            self.enable_contact_reports(path, contact_paths)
+        return str(path)
+
+    @staticmethod
+    def enable_contact_reports(path, contact_paths):
+        from pxr import Sdf, Usd
+
+        stage = Usd.Stage.Open(str(path))
+        for body in contact_paths:
+            prim = stage.GetPrimAtPath(body)
+            prim.AddAppliedSchema("PhysxContactReportAPI")
+            prim.CreateAttribute("physxContactReport:threshold", Sdf.ValueTypeNames.Float).Set(0.0)
+        stage.GetRootLayer().Save()
+
+    def read_contacts(self):
+        binding = self.contact_binding
+        if binding is None:
+            return {}
+        capacity = binding.max_contact_data_count
+        forces = np.empty((capacity, 1), dtype=np.float32)
+        positions = np.empty((capacity, 3), dtype=np.float32)
+        normals = np.empty_like(positions)
+        separations = np.empty_like(forces)
+        layout = np.zeros((binding.sensor_count, 2), dtype=np.int32)
+        actors = np.empty((capacity, 2), dtype=np.int64)
+        count = binding.read_raw_contact_data(forces, positions, normals, separations, layout, actors)
+        if count > capacity:
+            raise ValueError("CPU PhysX contact report exceeds the point capacity")
+        others = binding.get_other_actor_paths_from_ids(np.ascontiguousarray(actors[:count, 1])) if count else []
+        return {
+            path: [
+                {
+                    "other_prim_path": others[index],
+                    "position_world_m": positions[index].tolist(),
+                    "normal_world": normals[index].tolist(),
+                    "normal_force_n": float(forces[index, 0]),
+                    "separation_m": float(separations[index, 0]),
+                }
+                for index in range(start, start + size)
+            ]
+            for path, (size, start) in zip(binding.sensor_paths, layout, strict=True)
+        }
 
     def create_rigid_body_view(self, pattern):
         return Bodies(self, [path for path in self.paths if fnmatchcase(path, pattern)])
@@ -115,6 +179,14 @@ class ScenePhysics:
         self.values.clear()
 
     def close(self):
+        try:
+            if self.contact_binding is not None:
+                self.contact_binding.destroy()
+                self.contact_binding = None
+        finally:
+            self.close_scene()
+
+    def close_scene(self):
         try:
             if self.attached:
                 self.sim.wait_task(self.sim.detach_ovstage())
@@ -227,7 +299,7 @@ class CorexPrimitives:
         ]
         pci = ct.create_string_buffer(32)
         error = function(
-            int(os.environ["ISAACSIM_GPU_INDEX"]),
+            int(os.environ.get("TIANSHU_DEVICE_ORDINAL", os.environ["ISAACSIM_GPU_INDEX"])),
             self.states.ctypes.data,
             len(self.states),
             self.order.ctypes.data,

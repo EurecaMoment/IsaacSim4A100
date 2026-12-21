@@ -53,7 +53,9 @@ def persist(path, value):
 
 
 class JobQueue:
-    def __init__(self, output, capacity=64, engine="A100 CUDA"):
+    recover_queued = False
+
+    def __init__(self, output, capacity=64, engine="A100 CUDA", *, defer_recovery=False):
         self.output = Path(output).resolve()
         self.output.mkdir(parents=True, exist_ok=True)
         self.jobs = queue.Queue(maxsize=capacity)
@@ -67,6 +69,10 @@ class JobQueue:
         self.completed = 0
         self.failed = 0
         self.details = {}
+        if not defer_recovery:
+            self.recover_unfinished()
+
+    def recover_unfinished(self):
         # A planned scene-worker upgrade can reclaim selected queued jobs and a
         # read-only capture. All mutations already in progress remain interrupted.
         manifest = self.output / ".planned-restart.json"
@@ -77,9 +83,11 @@ class JobQueue:
             try:
                 record = json.loads(path.read_text())
                 if record.get("state") in {"queued", "running"}:
-                    if path.parent.name in allowed and not record.get("ready_capture"):
+                    planned = path.parent.name in allowed
+                    never_started = record["state"] == "queued" and (planned or self.recover_queued)
+                    if (planned or never_started or self.has_recovery_checkpoint(path.parent)) and not record.get("ready_capture"):
                         payload = json.loads((path.parent / "request.json").read_text())
-                        if record["state"] == "queued" or payload.get("operation") == "scene.capture":
+                        if never_started or payload.get("operation") == "scene.capture":
                             resume.append((record["queued_at"], path, record, payload))
                             continue
                     record.update(state="interrupted", error="Service restarted; job was not retried",
@@ -88,7 +96,7 @@ class JobQueue:
             except (OSError, ValueError):
                 continue
 
-        if len(resume) > capacity:
+        if len(resume) > self.jobs.maxsize:
             raise RuntimeError("Planned restart list exceeds queue capacity")
         for _, path, record, payload in sorted(resume, key=lambda item: item[0]):
             record.update(state="queued")
@@ -96,6 +104,9 @@ class JobQueue:
             self.jobs.put_nowait((record["id"], payload))
         if manifest.is_file():
             manifest.unlink()
+
+    def has_recovery_checkpoint(self, directory):
+        return False
 
     def prepare(self, value):
         return value

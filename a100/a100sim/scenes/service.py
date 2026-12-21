@@ -123,11 +123,14 @@ class SceneQueue(JobQueue):
                 )
             return health
 
+    supports_retained_interaction = False
+
     def prepare(self, value: dict[str, Any]) -> dict[str, Any]:
         """Reject unregistered actions before accepting a worker job."""
         if self.retained_only and (value.get("operation") != "scene.capture" or "camera_views" not in value):
             raise ValueError("This worker serves only new camera views of closed sessions")
-        if value.get("operation") not in OPERATIONS:
+        if (value.get("operation") not in OPERATIONS
+                or value.get("operation") == "physics.act" and not self.supports_retained_interaction):
             raise ValueError("Unknown scene operation")
         return value
 
@@ -160,7 +163,7 @@ def main() -> None:
         state.sessions = sessions or SimpleNamespace(root=args.retained_sessions.resolve())
         state.captures = CapturePool(state)
         state.details = {
-            "operations": ["scene.capture"] if state.retained_only else sorted(OPERATIONS),
+            "operations": ["scene.capture"] if state.retained_only else sorted(set(OPERATIONS) - (set() if state.supports_retained_interaction else {"physics.act"})),
             "max_cameras": 32,
             "session_storage": "retained flattened USD and measured CUDA state",
         }
